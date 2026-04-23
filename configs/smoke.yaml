@@ -1,0 +1,46 @@
+# Tiny config for validating the full train.py + evaluate.py pipeline on CPU
+# without real data. Uses small spatial dims and a shallow model so it finishes
+# in seconds. DO NOT use for real experiments.
+
+exp_name: smoke
+seed: 42
+
+data:
+  num_energy_bins: 3
+  num_materials: 3
+  patch_size: [16, 32, 32]
+  train_stride: [8, 16, 16]
+  val_stride: [16, 32, 32]
+  augment: false
+  synthetic:
+    enabled: true
+    num_train_volumes: 1
+    num_val_volumes: 1
+    vol_size: [3, 32, 64, 64]
+
+model:
+  encoder_channels: [8, 16, 32, 64, 128]
+  decoder_channels: [64, 32, 16, 8]
+  search_window_size: 7
+  num_neighbors: 10
+  ecc_hidden_dim: 16
+  alpha_z: 1.0
+  beta_xy: 9.0
+
+loss:
+  perc_type: vgg19_naive
+  lambda_0: 1.0
+  lambda_1: 0.01
+  lambda_2: 0.13
+  tv_lambda: 0.5
+  num_sample_slices: 4
+
+training:
+  batch_size: 1
+  learning_rate: 1.0e-4
+  num_epochs: 1
+  lr_decay_gamma: 0.99
+  val_every: 1
+  save_best: true
+  num_workers: 0
+  device: cpu

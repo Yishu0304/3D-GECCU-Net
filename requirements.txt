@@ -1,0 +1,9 @@
+torch>=2.0
+torchvision>=0.15
+numpy>=1.22
+scipy>=1.9
+scikit-image>=0.20
+matplotlib>=3.5
+PyYAML>=6.0
+lpips>=0.1.4
+tqdm>=4.60
