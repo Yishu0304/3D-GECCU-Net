@@ -1,0 +1,565 @@
+#!/usr/bin/env python3
+"""
+Evaluate a trained 3D GECCU-net on the validation set.
+
+Usage:
+    python scripts/evaluate.py --exp-dir results/exp1_vgg19_baseline
+
+Steps:
+    1. Load config_used.yaml from <exp-dir>
+    2. Load best_model.pth
+    3. Build val dataset (same config as training)
+    4. Run sliding-window inference on each val volume
+    5. Compute metrics (RMSE/MAE/PSNR/SSIM/LPIPS/edge_l1/TV)
+    6. Save to <exp-dir>/metrics.json and per-volume metrics.jsonl
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Sequence, Tuple
+
+import numpy as np
+import torch
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.datasets import (  # noqa: E402
+    build_datasets_from_config,
+    sliding_window_inference,
+    load_volumes_from_globs,
+    create_synthetic_volumes,
+    load_real_volume,
+)
+from src.metrics import evaluate_all, compute_hu_rmse  # noqa: E402
+from src.models import GECCUNet3D     # noqa: E402
+from src.utils import (               # noqa: E402
+    append_jsonl, dump_json, get_device, load_checkpoint, load_config,
+)
+
+
+def build_model(cfg: dict) -> GECCUNet3D:
+    m = cfg["model"]
+    data = cfg["data"]
+    sw_xy = int(m.get("search_window_xy", m.get("search_window_size", 9)))
+    sw_z = int(m.get("search_window_z", 11))
+    return GECCUNet3D(
+        in_channels=data["num_energy_bins"],
+        out_channels=data["num_materials"],
+        encoder_channels=tuple(m["encoder_channels"]),
+        decoder_channels=tuple(m["decoder_channels"]),
+        search_window_xy=sw_xy,
+        search_window_z=sw_z,
+        num_neighbors=m["num_neighbors"],
+        ecc_hidden_dim=m["ecc_hidden_dim"],
+        alpha_z=m["alpha_z"],
+        beta_xy=m["beta_xy"],
+        voxel_pitch=tuple(m.get("voxel_pitch", (1.0, 1.0, 1.0))),
+        normalize_dist=bool(m.get("normalize_dist", False)),
+        use_checkpoint=False,   # eval is no_grad, no need to checkpoint
+        softplus_beta=float(m.get("softplus_beta", 1.0)),
+    )
+
+
+def load_eval_volumes(data_cfg: dict, which: str = "test"):
+    """Yield (phantom_id, input, gt) for each evaluation volume.
+
+    `which` selects the phantom list when in real-phantom mode:
+      - "test": data_cfg.real.test_phantoms
+      - "val":  data_cfg.real.val_phantoms
+
+    Backwards-compatible: falls through to .npy globs (val) and synthetic
+    if real-phantom mode is not enabled.
+    """
+    real_cfg = data_cfg.get("real", {})
+    if real_cfg.get("enabled", False):
+        key = f"{which}_phantoms"
+        if key not in real_cfg:
+            raise KeyError(f"data.real.{key} not in config")
+        phantoms = list(real_cfg[key])
+        data_root = real_cfg["data_root"]
+        vol_shape = tuple(real_cfg.get("vol_shape", (800, 512, 512)))
+        vol_tag = real_cfg.get("vol_tag", "512x512x800")
+        use_volume_fraction = bool(real_cfg.get("use_volume_fraction", False))
+        pure_density = tuple(real_cfg.get(
+            "pure_density", (1.0, 3.18, 4.93)))
+        if use_volume_fraction:
+            print(f"[eval] use_volume_fraction=True; "
+                  f"GT will be loaded as volume fraction "
+                  f"(pure_density={pure_density})")
+        print(f"[eval] real-phantom {which} set: {len(phantoms)} phantoms")
+        for ph in phantoms:
+            inp, tgt = load_real_volume(data_root, ph, vol_shape=vol_shape,
+                                        vol_tag=vol_tag, into_ram=True,
+                                        use_volume_fraction=use_volume_fraction,
+                                        pure_density=pure_density)
+            yield ph, inp, tgt
+        return
+
+    has_glob = all(k in data_cfg for k in ("val_input_glob", "val_target_glob"))
+    if has_glob:
+        ins, gts = load_volumes_from_globs(data_cfg["val_input_glob"],
+                                           data_cfg["val_target_glob"])
+        for i, (a, b) in enumerate(zip(ins, gts)):
+            yield f"vol{i:03d}", a, b
+        return
+
+    syn = data_cfg.get("synthetic", {})
+    if not syn.get("enabled", False):
+        raise RuntimeError("No real/glob/synthetic eval data configured.")
+    n_val = syn.get("num_val_volumes", 1)
+    vol_size = tuple(syn.get("vol_size", (3, 32, 64, 64)))
+    num_materials = data_cfg.get("num_materials", 3)
+    print("[eval] using SYNTHETIC eval data")
+    ins, gts = create_synthetic_volumes(
+        n_val, vol_size=vol_size, num_materials=num_materials, seed=1
+    )
+    for i, (a, b) in enumerate(zip(ins, gts)):
+        yield f"syn{i:03d}", a, b
+
+
+def aggregate(per_volume: List[Dict[str, object]]) -> Dict[str, Dict[str, float]]:
+    """Return {metric: {mean, std, n}} over volumes, ignoring NaN.
+
+    Skips non-scalar fields (e.g., line profile 1D arrays under `lp_*` keys);
+    those stay in the per-volume jsonl for downstream paper-figure scripts.
+    """
+    agg: Dict[str, Dict[str, float]] = {}
+    if not per_volume:
+        return agg
+    keys = set()
+    for rec in per_volume:
+        keys |= set(rec.keys())
+    for k in sorted(keys):
+        # Only aggregate numeric (int/float) fields; skip lists, dicts, strings.
+        scalar_vals: List[float] = []
+        for rec in per_volume:
+            v = rec.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                scalar_vals.append(float(v))
+        if not scalar_vals:
+            continue
+        vals = np.array(scalar_vals, dtype=np.float64)
+        vals = vals[np.isfinite(vals)]
+        if vals.size == 0:
+            agg[k] = {"mean": float("nan"), "std": float("nan"), "n": 0}
+        else:
+            agg[k] = {
+                "mean": float(vals.mean()),
+                "std": float(vals.std(ddof=0)),
+                "n": int(vals.size),
+            }
+    return agg
+
+
+# ---------------------------------------------------------------------------
+# Prediction saving + slice previews
+# ---------------------------------------------------------------------------
+# Per-material display ranges for color scaling.
+# water HU range: gray [-200, 400]; concentrations in g/cm^3.
+# Paper-style display windows (Shi et al. MBEC 2024, Fig 3 caption):
+#   "Display window sizes of the calcium, water, and iodine map are
+#    [0, 0.13], [0, 1.2], and [0, 3e-4], respectively."
+# Channel order in our pipeline: (water=0, calcium=1, iodine=2).
+_MATERIAL_NAMES = ("water", "calcium", "iodine")
+_MATERIAL_VMAX_MASS = (1.2, 0.13, 3e-4)        # g/cm^3, paper Fig 3 caption
+# Volume-fraction equivalents (mass / pure_density), with water capped at 1.0
+# since fractions don't physically exceed 100%.
+_MATERIAL_VMAX_VOL = (1.0, 0.13 / 3.18, 3e-4 / 4.93)
+# Default kept as mass-density for backward compat; evaluate.py picks one
+# based on cfg.data.real.use_volume_fraction at runtime.
+_MATERIAL_VMAX = _MATERIAL_VMAX_MASS
+_HU_WINDOW = (-200, 400)                 # display window for HU images
+
+
+def save_lineprofile_pngs(per_phantom_metrics: Dict[str, object],
+                          line_cfgs: Sequence[Dict[str, object]],
+                          phantom: str, out_dir: Path) -> None:
+    """Plot line profiles (pred vs GT) extracted by evaluate_all().
+
+    For each line in line_cfgs, expects per_phantom_metrics to contain:
+        lp_<name>     -- 1D list (prediction values along the line)
+        lp_<name>_gt  -- 1D list (ground truth values along the line)
+    Skips silently if either is missing.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for cfg in line_cfgs:
+        name = cfg.get("name")
+        if not name:
+            continue
+        pred_arr = per_phantom_metrics.get(f"lp_{name}")
+        gt_arr = per_phantom_metrics.get(f"lp_{name}_gt")
+        if pred_arr is None or gt_arr is None:
+            continue
+        pred_arr = list(pred_arr)
+        gt_arr = list(gt_arr)
+        if len(pred_arr) == 0:
+            continue
+
+        x = list(range(len(pred_arr)))
+        material = cfg.get("material", "?")
+        direction = cfg.get("direction", "?")
+
+        # Paper's display vmax (for reference line only — data may exceed it,
+        # e.g. our XCAT phantom aorta iodine reaches ~1.2e-2 vs paper's 3e-4).
+        try:
+            paper_vmax = _MATERIAL_VMAX[_MATERIAL_NAMES.index(material)]
+        except ValueError:
+            paper_vmax = None
+
+        # Use ACTUAL data max for y-limit so peaks aren't clipped.
+        data_max = max(max(pred_arr), max(gt_arr), 0.0)
+
+        fig, ax = plt.subplots(figsize=(8, 4))
+        ax.plot(x, gt_arr, color="black", lw=1.8, label="Ground Truth")
+        ax.plot(x, pred_arr, color="tab:purple", lw=1.4, label="GECCU-net")
+        # Paper display window as a faint horizontal reference (only if it's
+        # below the actual data peak; otherwise it would be off-chart).
+        if paper_vmax is not None and 0 < paper_vmax < data_max:
+            ax.axhline(paper_vmax, color="gray", ls="--", lw=0.8, alpha=0.6,
+                       label=f"Paper display vmax ({paper_vmax:g})")
+        ax.set_xlabel(f"Voxel along {direction}-axis")
+        ax.set_ylabel(f"{material} concentration (g/cm$^3$)")
+        ax.set_title(f"{phantom} — {name}")
+        if data_max > 0:
+            # 10% headroom above peak so the curve isn't pressed against the title
+            ax.set_ylim(0, data_max * 1.10)
+        ax.grid(alpha=0.3)
+        ax.legend(loc="best", fontsize=9)
+        plt.tight_layout()
+        plt.savefig(out_dir / f"{phantom}_lp_{name}.png",
+                    dpi=100, bbox_inches="tight")
+        plt.close(fig)
+
+
+def save_raw_predictions(pred: np.ndarray, phantom: str, out_dir: Path,
+                         vol_tag: str = "512x512x800") -> None:
+    """Save 3-material prediction as 3 .raw files (matches GT naming convention).
+
+    pred: (3, D, H, W) float32, channel order (water, calcium, iodine)
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for i, name in enumerate(_MATERIAL_NAMES):
+        path = out_dir / f"{phantom}_{name}_pred_{vol_tag}.raw"
+        pred[i].astype(np.float32).tofile(path)
+
+
+def save_slice_previews(pred: np.ndarray, gt: np.ndarray, inp: np.ndarray,
+                        phantom: str, out_dir: Path,
+                        slices: Sequence[int]) -> None:
+    """Save preview PNGs at each requested z slice (paper-style layout).
+
+    For each z, writes TWO PNGs:
+      - <phantom>_z<NNN>_clean.png    : 2x3 grid
+            row 0: GT (water, calcium, iodine)  -- gray cmap, paper vmax
+            row 1: Pred (water, calcium, iodine)
+      - <phantom>_z<NNN>_witherr.png  : 3x3 grid
+            rows 0/1 same as clean; row 2: |Pred - GT| (gray, paper vmax)
+
+    Rationale: paper Fig 3 displays each material with its own [0, vmax]
+    grayscale window. With per-material vmax = (1.2, 0.13, 3e-4) for
+    (water, Ca, I), the iodine vessel structures become visible — earlier
+    versions used a uniform vmax of 0.05 which left iodine ~all black.
+
+    pred / gt: (3, D, H, W) in channel order (water, calcium, iodine).
+    inp: (m=2, D, H, W) in HU (only used to prefix the title; not displayed
+    in the paper-style preview to keep the layout matching paper Fig 3).
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    D = pred.shape[1]
+    valid_z = [z for z in slices if 0 <= z < D]
+    if not valid_z:
+        return
+
+    for z in valid_z:
+        # ---- Version 1: clean — 2x3 grid (GT row, Pred row) ----
+        fig, axes = plt.subplots(2, 3, figsize=(12, 8))
+        for i, name in enumerate(_MATERIAL_NAMES):
+            vmax = _MATERIAL_VMAX[i]
+            axes[0, i].imshow(gt[i, z], cmap="gray", vmin=0, vmax=vmax)
+            axes[0, i].set_title(f"{name} GT  (vmax={vmax:g})", fontsize=11)
+            axes[1, i].imshow(pred[i, z], cmap="gray", vmin=0, vmax=vmax)
+            axes[1, i].set_title(f"{name} Pred", fontsize=11)
+        for ax in axes.ravel():
+            ax.axis("off")
+        # Row labels on the left
+        axes[0, 0].text(-0.05, 0.5, "Ground Truth",
+                        transform=axes[0, 0].transAxes,
+                        rotation=90, va="center", ha="right",
+                        fontsize=12, fontweight="bold")
+        axes[1, 0].text(-0.05, 0.5, "GECCU-net",
+                        transform=axes[1, 0].transAxes,
+                        rotation=90, va="center", ha="right",
+                        fontsize=12, fontweight="bold")
+        plt.suptitle(f"{phantom}  z={z}", fontsize=13)
+        plt.tight_layout()
+        plt.savefig(out_dir / f"{phantom}_z{z:03d}_clean.png",
+                    dpi=100, bbox_inches="tight")
+        plt.close(fig)
+
+        # ---- Version 2: with absolute error — 3x3 grid ----
+        fig, axes = plt.subplots(3, 3, figsize=(12, 12))
+        for i, name in enumerate(_MATERIAL_NAMES):
+            vmax = _MATERIAL_VMAX[i]
+            axes[0, i].imshow(gt[i, z], cmap="gray", vmin=0, vmax=vmax)
+            axes[0, i].set_title(f"{name} GT  (vmax={vmax:g})", fontsize=11)
+            axes[1, i].imshow(pred[i, z], cmap="gray", vmin=0, vmax=vmax)
+            axes[1, i].set_title(f"{name} Pred", fontsize=11)
+            err_abs = np.abs(pred[i, z] - gt[i, z])
+            # Error vmax: same as the material vmax so visual scale matches.
+            im = axes[2, i].imshow(err_abs, cmap="gray", vmin=0, vmax=vmax)
+            axes[2, i].set_title(f"|Pred − GT|", fontsize=11)
+            plt.colorbar(im, ax=axes[2, i], fraction=0.046, pad=0.04)
+        for ax in axes.ravel():
+            ax.axis("off")
+        axes[0, 0].text(-0.05, 0.5, "Ground Truth",
+                        transform=axes[0, 0].transAxes,
+                        rotation=90, va="center", ha="right",
+                        fontsize=12, fontweight="bold")
+        axes[1, 0].text(-0.05, 0.5, "GECCU-net",
+                        transform=axes[1, 0].transAxes,
+                        rotation=90, va="center", ha="right",
+                        fontsize=12, fontweight="bold")
+        axes[2, 0].text(-0.05, 0.5, "|Error|",
+                        transform=axes[2, 0].transAxes,
+                        rotation=90, va="center", ha="right",
+                        fontsize=12, fontweight="bold")
+        plt.suptitle(f"{phantom}  z={z}  (with error)", fontsize=13)
+        plt.tight_layout()
+        plt.savefig(out_dir / f"{phantom}_z{z:03d}_witherr.png",
+                    dpi=100, bbox_inches="tight")
+        plt.close(fig)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--exp-dir", required=True, type=Path,
+                        help="Path to results/<exp_name>/")
+    parser.add_argument("--checkpoint", type=str, default="best_model.pth",
+                        choices=["best_model.pth", "last_model.pth"])
+    parser.add_argument("--lpips-eval-net", type=str, default="alex",
+                        choices=["alex", "vgg", "squeeze", "none"],
+                        help="LPIPS backbone for eval (pick a DIFFERENT net "
+                             "than the training loss)")
+    parser.add_argument("--stride-factor", type=float, default=0.5,
+                        help="Inference stride = patch * factor. "
+                             "0.5 = 50%% overlap (default, smooths patch "
+                             "boundaries via Gaussian importance map). "
+                             "1.0 = no overlap (legacy, visible patch grid).")
+    parser.add_argument("--which", type=str, default="test",
+                        choices=["test", "val"],
+                        help="Which phantom list from data.real to evaluate")
+    parser.add_argument("--save-predictions", type=str, default="light",
+                        choices=["none", "light", "full"],
+                        help="What to save per phantom: "
+                             "'none'=metrics only, "
+                             "'light'=preview PNGs only (default, ~30MB/phantom), "
+                             "'full'=preview PNGs + 3 .raw volumes (~2.4GB/phantom)")
+    parser.add_argument("--preview-slices", type=int, nargs="+",
+                        default=[100, 200, 300, 400, 500, 600, 700],
+                        help="z indices to render as preview PNGs")
+    parser.add_argument("--lineprofile-config", type=str,
+                        default="configs/lineprofiles.yaml",
+                        help="YAML file with line profile definitions. "
+                             "Set to '' to disable line profile extraction.")
+    args = parser.parse_args()
+
+    cfg_path = args.exp_dir / "config_used.yaml"
+    if not cfg_path.exists():
+        print(f"[eval] ERROR: {cfg_path} not found")
+        return 1
+    cfg = load_config(cfg_path)
+    device = get_device(cfg["training"].get("resolved_device", None) or None)
+    print(f"[eval] exp={cfg['exp_name']}  device={device}")
+
+    # ---- units (volume fraction vs mass density) ----
+    real_cfg = cfg.get("data", {}).get("real", {})
+    use_volume_fraction = bool(real_cfg.get("use_volume_fraction", False))
+    pure_density = tuple(float(d) for d in real_cfg.get(
+        "pure_density", (1.0, 3.18, 4.93)))
+    if use_volume_fraction:
+        # Switch preview/lineprofile vmax to vol-fraction range so display
+        # matches the model output units.
+        global _MATERIAL_VMAX
+        _MATERIAL_VMAX = _MATERIAL_VMAX_VOL
+        print(f"[eval] units=volume_fraction  pure_density={pure_density}  "
+              f"display_vmax={_MATERIAL_VMAX}")
+    else:
+        print(f"[eval] units=mass_density  display_vmax={_MATERIAL_VMAX}")
+
+    # --- load model ---
+    model = build_model(cfg).to(device)
+    ckpt_path = args.exp_dir / "checkpoints" / args.checkpoint
+    load_checkpoint(ckpt_path, model, map_location=device)
+    model.eval()
+
+    # --- inference settings ---
+    patch_size = tuple(cfg["data"]["patch_size"])
+    stride = tuple(max(1, int(p * args.stride_factor)) for p in patch_size)
+    print(f"[eval] which={args.which}  patch={patch_size}  stride={stride}")
+
+    # LPIPS eval backbone (must differ from training)
+    lpips_eval_net = None if args.lpips_eval_net == "none" else args.lpips_eval_net
+    train_perc = cfg["loss"]["perc_type"]
+    if lpips_eval_net is not None:
+        # auto-swap if user accidentally picked same backbone as training
+        if train_perc == "lpips_alex" and lpips_eval_net == "alex":
+            lpips_eval_net = "vgg"
+            print("[eval] swapping LPIPS eval to 'vgg' (training used alex)")
+        elif train_perc == "lpips_vgg" and lpips_eval_net == "vgg":
+            lpips_eval_net = "alex"
+            print("[eval] swapping LPIPS eval to 'alex' (training used vgg)")
+        elif train_perc == "lpips_squeeze" and lpips_eval_net == "squeeze":
+            lpips_eval_net = "alex"
+            print("[eval] swapping LPIPS eval to 'alex' (training used squeeze)")
+
+    # --- line profile config ---
+    line_cfgs: List[Dict[str, object]] = []
+    if args.lineprofile_config:
+        lp_path = Path(args.lineprofile_config)
+        if lp_path.exists():
+            lp_yaml = load_config(lp_path)
+            line_cfgs = list(lp_yaml.get("lineprofiles", []))
+            print(f"[eval] line profiles loaded ({len(line_cfgs)}) from {lp_path}")
+        else:
+            print(f"[eval] WARN line profile config not found: {lp_path}")
+
+    # --- inference + metrics ---
+    per_vol_log = args.exp_dir / "logs" / f"eval_per_volume_{args.which}.jsonl"
+    per_vol_log.unlink(missing_ok=True)
+
+    preview_dir = args.exp_dir / "preview"
+    raw_pred_dir = args.exp_dir / "predictions"
+    save_mode = args.save_predictions
+    vol_tag = cfg.get("data", {}).get("real", {}).get("vol_tag", "512x512x800")
+
+    all_records: List[Dict[str, float]] = []
+    for i, (phantom, vin, vgt) in enumerate(load_eval_volumes(cfg["data"], which=args.which)):
+        print(f"[eval] volume {i+1} ({phantom})  input={vin.shape}")
+        pred = sliding_window_inference(model, vin, patch_size=patch_size,
+                                        stride=stride, device=str(device))
+
+        # Primary metrics on whatever units the model trained in (vol fraction
+        # if use_volume_fraction=True, else mass density).
+        rec_primary = evaluate_all(pred, vgt, lpips_eval_net=lpips_eval_net,
+                                   lpips_eval_device=str(device),
+                                   lineprofile_configs=line_cfgs or None,
+                                   body_mask="auto")
+
+        if use_volume_fraction:
+            # Also compute mass-density metrics by re-scaling pred and gt
+            # by per-channel pure densities.
+            pred_md = pred.astype(np.float32, copy=True)
+            vgt_md = vgt.astype(np.float32, copy=True)
+            for c, d in enumerate(pure_density):
+                pred_md[c] *= d
+                vgt_md[c] *= d
+            rec_mass = evaluate_all(
+                pred_md, vgt_md, lpips_eval_net=lpips_eval_net,
+                lpips_eval_device=str(device),
+                lineprofile_configs=None,   # line profiles only saved once (vol)
+                body_mask="auto",
+            )
+            rec: Dict[str, Any] = {}
+            for k, v in rec_primary.items():
+                if k.startswith("lp_"):
+                    # Keep raw vol-fraction line profile values once
+                    rec[k] = v
+                else:
+                    rec[f"vol_{k}"] = v
+            for k, v in rec_mass.items():
+                if k.startswith("lp_"):
+                    continue
+                rec[f"mass_{k}"] = v
+        else:
+            rec = rec_primary
+            # For HU computation we need MASS DENSITY units. When training in
+            # mass density, pred/vgt are already mass density.
+            pred_md = pred
+            vgt_md = vgt
+
+        # ---- Synthesized HU RMSE at 80 / 140 keV (Liu 2009 forward model) ----
+        # Uses NIST monochromatic mass attenuation coefficients (see
+        # src/metrics.py:DEFAULT_MASS_ATTEN_COEF). Computed inside body mask
+        # to match paper convention.
+        body_mask_hu = (vgt_md.sum(axis=0) > 1e-2)
+        for energy_keV in (80, 140):
+            try:
+                hu_rmse = compute_hu_rmse(pred_md, vgt_md,
+                                          energy_keV=energy_keV,
+                                          mask=body_mask_hu)
+                rec[f"hu_rmse_{energy_keV}kvp"] = hu_rmse
+            except Exception as e:
+                rec[f"hu_rmse_{energy_keV}kvp"] = float("nan")
+                print(f"   [hu_rmse {energy_keV}kvp] WARN: {e}")
+
+        rec["volume_idx"] = i
+        rec["phantom"] = phantom
+        append_jsonl(per_vol_log, rec)
+        all_records.append(rec)
+        print("   " + "  ".join(
+            f"{k}={v:.4f}" for k, v in rec.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        ))
+
+        # ---- Save predictions/previews per save_mode ----
+        if save_mode in ("light", "full"):
+            try:
+                save_slice_previews(pred, vgt, vin, phantom, preview_dir,
+                                    slices=args.preview_slices)
+                print(f"   preview PNGs → {preview_dir}/{phantom}_z*.png")
+            except Exception as e:
+                print(f"   [preview] WARN failed for {phantom}: {e}")
+            if line_cfgs:
+                try:
+                    save_lineprofile_pngs(rec, line_cfgs, phantom, preview_dir)
+                    print(f"   line profile PNGs → {preview_dir}/{phantom}_lp_*.png")
+                except Exception as e:
+                    print(f"   [lineprofile] WARN failed for {phantom}: {e}")
+        if save_mode == "full":
+            try:
+                save_raw_predictions(pred, phantom, raw_pred_dir, vol_tag=vol_tag)
+                print(f"   .raw predictions → {raw_pred_dir}/{phantom}_*_pred_*.raw")
+            except Exception as e:
+                print(f"   [save .raw] WARN failed for {phantom}: {e}")
+
+    # --- aggregate ---
+    agg = aggregate([{k: v for k, v in r.items()
+                      if k not in ("volume_idx", "phantom")}
+                     for r in all_records])
+
+    out = {
+        "exp_name": cfg["exp_name"],
+        "perc_type": cfg["loss"]["perc_type"],
+        "alpha_z": cfg["model"]["alpha_z"],
+        "beta_xy": cfg["model"]["beta_xy"],
+        "checkpoint": args.checkpoint,
+        "which": args.which,
+        "num_volumes": len(all_records),
+        "phantoms": [r["phantom"] for r in all_records],
+        "metrics": agg,
+    }
+    out_path = args.exp_dir / f"metrics_{args.which}.json"
+    dump_json(out_path, out)
+    print(f"\n[eval] saved aggregated metrics to {out_path}")
+
+    # Pretty print
+    print("\n  Aggregate (mean ± std over volumes):")
+    for k, stats in agg.items():
+        print(f"    {k:<20s} = {stats['mean']:.6f} ± {stats['std']:.6f}  (n={stats['n']})")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

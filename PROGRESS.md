@@ -1,72 +1,100 @@
 # Development Progress
 
-**Status: ✅ All 3 checkpoints complete. Project ready for real data.**
+**Status:** ✅ RSNA submission ready — 6-round MCCV complete, baseline comparison done, support document with quantitative table delivered.
 
-## ✅ Checkpoint 1 — Core skeleton
+Last updated: 2026-05-05
 
-- `src/__init__.py`
-- `src/models.py`      — GECCUNet3D, NonLocalFeatureExtractor3D (z-weighted default)
-- `src/losses.py`      — TVLoss3D, PerceptualLoss3D (baseline), LPIPSLoss3D, HybridLoss3D
-- `src/utils.py`       — config loading, seed, checkpoint, device, JSON logging
-- `configs/`           — 5 experiment configs (exp1~4 main + exp5 ablation) + smoke
-- `scripts/smoke_test.py` — runs without real data
-- `requirements.txt`
+---
 
-**Validated**: `python scripts/smoke_test.py` passes all 3 sections on CPU:
-```
-[1] Non-local z-bias:         ✓ PASS  (mean|dz|: 0.80 → 2.60, mean|dxy|: 0.95 → 0.35)
-[2] All perceptual variants:  ✓ PASS  (5 variants forward + backward OK)
-[3] Full model one-step:      ✓ PASS  (forward + backward + optimizer step)
-```
+## Final results — 6-round MCCV (`5.3_sweep02_newlambda`)
 
-## ✅ Checkpoint 2 — Training & evaluation pipeline
+| Metric | Mean ± std (n = 30 test phantoms) |
+|--------|----------------------------------|
+| RMSE   | 0.0996 ± 0.0162 g/cm³ |
+| MAE    | 0.0323 ± 0.0040 g/cm³ |
+| **PSNR** | **20.82 ± 1.39 dB** |
+| **SSIM** | **0.864 ± 0.026** |
+| FSIM   | 0.974 ± 0.010 |
+| LPIPS-VGG | 0.275 ± 0.020 |
 
-- `src/metrics.py`  — RMSE, MAE, PSNR, SSIM (3D), LPIPS-eval, edge_l1, TV
-- `src/datasets.py` — MECT3DDataset with glob loader + synthetic fallback + sliding-window inference
-- `scripts/train.py`    — CLI: `python scripts/train.py --config configs/expN.yaml`
-- `scripts/evaluate.py` — CLI: `python scripts/evaluate.py --exp-dir results/expN`
+**Best round:** round04 (val loss 0.1108).
+**MCCV val loss:** 0.1255 ± 0.0085 (CV = 6.8%).
 
-**Validated** end-to-end with `configs/smoke.yaml`:
-- `train.py` runs 1 epoch → saves `best_model.pth` + `train_log.jsonl` + `summary.json`
-- `evaluate.py` loads it, runs sliding-window inference, saves `metrics.json`
+### Per-material highlights
 
-## ✅ Checkpoint 3 — Analysis notebooks & docs
+| Material | RMSE | PSNR (dB) | SSIM | Dice |
+|---------|------|-----------|------|------|
+| Water   | 0.169 ± 0.028 | 16.24 ± 1.40 | 0.612 ± 0.081 | 0.856 ± 0.064 |
+| Calcium | 0.036 ± 0.007 | 29.62 ± 1.77 | 0.982 ± 0.005 | 0.857 ± 0.046 |
+| Iodine  | 0.002 ± 0.003 | 23.02 ± 8.16 | 0.980 ± 0.007 | 0.720 ± 0.131 |
 
-- `notebooks/01_compare_results.ipynb` — loads all `metrics.json`, produces table + bar charts + rank comparison + ablation pairing
-- `notebooks/02_visualize_outputs.ipynb` — side-by-side slice visualization, prediction vs. GT vs. error maps across all experiments
-- `README.md`
+### vs. LSQ-volconv baseline (n = 2 phantoms)
 
-## Experimental plan summary
+| | Direct inversion | CSA-GECU-Net | Improvement |
+|---|---|---|---|
+| Aggregate PSNR | 14.07 dB | 20.82 dB | **+6.75 dB** |
+| Aggregate SSIM | 0.385 | 0.864 | **2.24×** |
+| Iodine PSNR | −6.15 dB | 23.02 dB | **+29.17 dB** |
+| Iodine Dice | 0.023 | 0.720 | **30.92×** |
+| Calcium PSNR | 16.52 dB | 29.62 dB | **+13.10 dB** |
+| Calcium Dice | 0.093 | 0.857 | **9.18×** |
 
-| # | Config | Perceptual | β_xy | Notes |
-|---|--------|-----------|------|-------|
-| 1 | exp1_vgg19_baseline  | vgg19_naive  | 9 | Baseline (original notebook) |
-| 2 | exp2_lpips_vgg       | lpips_vgg    | 9 | LPIPS with VGG-16 |
-| 3 | exp3_lpips_alex      | lpips_alex   | 9 | LPIPS with AlexNet (paper best) |
-| 4 | exp4_lpips_squeeze   | lpips_squeeze| 9 | LPIPS with SqueezeNet |
-| 5 | exp5_ablation_iso    | [winner of 1~4] | **1** | Ablation: isotropic distance |
+---
 
-Run order: exp1 → exp2 → exp3 → exp4 → (pick winner) → fill exp5 config → exp5.
+## Completed checkpoints
 
-## What the user still needs to do
+### ✅ CP1 — Core skeleton (Apr 27)
+- `src/models.py` — GECCUNet3D + NonLocalFeatureExtractor3D (z-weighted, configurable)
+- `src/losses.py` — TVLoss3D, PerceptualLoss3D, LPIPSLoss3D, HybridLoss3D
+- `src/utils.py`, `src/datasets.py`, `src/metrics.py`
+- `scripts/smoke_test.py` validation passing
 
-1. **Fill in real data paths** in `configs/exp*.yaml` under `data:` once
-   simulation data is ready (see README "Preparing real data").
-2. **Tune `lambda_1`** for each perceptual loss. Starting values are based on
-   the smoke test's measured loss magnitudes, but final values should be
-   chosen once L1 magnitude on real data is known.
-3. **After exp1~4**: update `configs/exp5_ablation_iso.yaml` so
-   `loss.perc_type` and `loss.lambda_1` match the winning experiment.
+### ✅ CP2 — Training & evaluation pipeline (Apr 28-30)
+- `scripts/train.py` — main training entry
+- `scripts/evaluate.py` — sliding-window inference + metrics
+- `scripts/run_mccv.py` — Monte-Carlo CV orchestrator (parallel multi-GPU)
+
+### ✅ CP3 — Hyperparameter screening (Apr 29 – May 2)
+Done across 4 phases (all configs/results archived in `configs/old/` and `results/5.1-5.2/`, `results/5.3/`):
+- **Phase 1**: 5 perceptual-loss variants → LPIPS-AlexNet wins
+- **Phase 2**: β-screening → β_xy = 1.5 wins (mild xy-bias)
+- **Phase 3**: Per-material LPIPS weighting → `perc_iodine_weight = 5×`
+- **Phase 4**: Lambda re-balance → `λ_L1=1.0, λ_perc=0.054, λ_TV=1.16` (target loss balance 50/30/20)
+
+Final config: [`configs/5.3_sweep02.yaml`](configs/5.3_sweep02.yaml)
+
+### ✅ CP4 — 6-round MCCV (May 3-5)
+- 54 phantoms total, each round draws 5 test + 5 val + 44 train
+- Cross-round test overlap ≤ 2 phantoms
+- Per round: ~22 hours train (early-stop at 33-62 epochs) + ~1 hour eval
+- Total: ~5 days wall-clock on 3 × RTX 4090 (2 rounds per GPU)
+- All 6 rounds: full per-phantom test eval + preview PNGs + line profiles
+
+### ✅ CP5 — Baseline comparison (May 4-5)
+- **LSQ-volconv** (`scripts/baseline_lsq.py`): direct-inversion baseline with body mask + multi-threaded eval. Run on 2 phantoms (female_pt106, male_pt155).
+- **Xue 2017** (`scripts/baseline_xue2017.py`): statistical multi-material decomposition. Demo run on female_pt106.
+- New eval extensions: per-material breakdown, FSIM, Dice, line profiles, body-mask metrics.
+
+### ✅ CP6 — Visualization & support documents (May 5)
+- `scripts/viz_lineprofile_locations.py` — overlays line samples on GT slices
+- `scripts/viz_lineprofile_recolor.py` — re-renders profiles with color-matched legend
+- Support document (`~/Desktop/support document.docx`) — quantitative table + figures with captions
+
+---
+
+## Outstanding (deferred to journal)
+
+- [ ] Run LSQ on remaining 28 test phantoms for fair n=30 vs n=30 comparison
+- [ ] Full Xue 2017 baseline across 30 test phantoms
+- [ ] Anatomical region-level (chest vs abdomen) per-material breakdown
+- [ ] Optional: 3D U-net baseline (GECCU minus LNFA + ECC modules)
+
+---
 
 ## Key engineering notes
 
-- **Padding mode**: `NonLocalFeatureExtractor3D.forward` uses `replicate`
-  padding, not `reflect`. This is a FIX vs. the original notebook — with
-  reflect, the deepest encoder layer's spatial dim (2) is too small for the
-  K=9 search window's pad=4. See comment in `src/models.py`.
-- **MPS unsupported**: Apple Silicon's MPS backend does not support Conv3D
-  or 5D `aten::mean.dim`. `get_device` auto-selects `cuda` or `cpu`; use
-  `--device cpu` for local smoke tests on Mac.
-- **Back-compat**: setting `alpha_z=1.0, beta_xy=1.0` gives identical
-  behavior to the original isotropic notebook; state_dicts remain loadable
-  either way (the two weights live in buffers, not parameters).
+- **Body mask convention**: RMSE / MAE / PSNR / Dice are computed only inside body voxels (`gt.sum(axis=0) > 1e-2`). SSIM / FSIM / edge_L1 / TV are computed on the full volume.
+- **Memory-efficient metrics**: `compute_edge_l1` and `compute_tv_3d` are now per-channel + ThreadPoolExecutor parallelized (peak memory ~5 GB instead of ~60 GB on full 3×800×512×512 volumes).
+- **One-time astype**: `evaluate_all` casts pred/gt to float64 once at top level; downstream metric calls use `.astype(..., copy=False)` (no-op when dtype matches), ~10× reduction in memory bandwidth.
+- **MCCV split manifests** stored in `results/5.3_sweep02_newlambda_summary/round0?/split_manifest.json` for reproducibility.
+- **Per-round checkpoints** at `results/5.3_sweep02_newlambda/round0?/checkpoints/best_model.pth` (1.1 GB each).

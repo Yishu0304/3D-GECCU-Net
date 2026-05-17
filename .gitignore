@@ -52,15 +52,18 @@ ENV/
 # ---------------------------------------------------------------------------
 # Project outputs — don't commit training artifacts
 # ---------------------------------------------------------------------------
-# Keep the results/ directory structure but ignore all training outputs
-results/*/checkpoints/
-results/*/logs/
-results/*/*.pth
-results/*/*.pt
-results/smoke/
-
-# Keep .gitkeep files if you want to preserve empty directories
+# results/ contains training artifacts (checkpoints, preview PNGs, per-volume
+# metric dumps). All can be regenerated from the configs + src/ code, so the
+# entire directory is ignored to keep the repo lean. Only the .gitkeep marker
+# is preserved.
+results/*
 !results/.gitkeep
+
+# ---------------------------------------------------------------------------
+# Editor / shell history — never commit personal config
+# ---------------------------------------------------------------------------
+.obsidian/
+.Rhistory
 
 # ---------------------------------------------------------------------------
 # Data files — never commit raw data

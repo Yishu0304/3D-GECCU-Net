@@ -1,0 +1,50 @@
+# Line profile definitions for evaluate.py
+#
+# Each profile extracts a 1D array along a single axis through one material map.
+# Output:
+#   - 1D values written to logs/eval_per_volume_*.jsonl  (key: lp_<name>)
+#   - PNG plot written to preview/<phantom>_lp_<name>.png
+#
+# Direction:
+#   - 'x': horizontal line at fixed (z, y), spanning x_range
+#   - 'y': vertical line at fixed (z, x), spanning y_range
+#   - 'z': cross-slice line at fixed (y, x), spanning z_range
+#
+# Material: one of {water, calcium, iodine}  (channel 0/1/2 of pred and gt)
+#
+# Coordinates assume vol_shape = (D=800, H=512, W=512).
+# Adjust per phantom anatomy after first MCCV round if needed.
+
+lineprofiles:
+  # 1. xy line through abdominal organs (fat -> muscle -> liver) -- water map
+  - name: xy_through_organs
+    direction: x
+    z: 400
+    y: 256
+    x_range: [80, 432]
+    material: water
+
+  # 2. xy line through aorta -- iodine map (DECT clinical highlight)
+  - name: xy_through_aorta
+    direction: x
+    z: 400
+    y: 220
+    x_range: [200, 312]
+    material: iodine
+
+  # 3. xy line through cortical bone -- calcium map (beam-hardening evidence)
+  - name: xy_through_bone
+    direction: x
+    z: 400
+    y: 350
+    x_range: [180, 332]
+    material: calcium
+
+  # 4. z line through liver center -- water map (cross-slice consistency,
+  #    the 3D differentiator vs 2D paper)
+  - name: z_through_liver
+    direction: z
+    y: 280
+    x: 256
+    z_range: [200, 700]
+    material: water

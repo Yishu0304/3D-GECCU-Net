@@ -1,0 +1,76 @@
+# Sweep round 5: beta_xy = 0.5
+#
+# Same architecture + loss as sweep01_balanced_lambda.
+# Only diff: non-local distance metric becomes
+#     d^2 = alpha_z * dz^2 + 0.5 * (dy^2 + dx^2)
+# i.e. xy direction is "cheaper" -> top-20 neighbors lean further in the
+# xy plane than in z (compared to isotropic beta_xy=1).
+
+exp_name: sweep05_betaxy_05
+seed: 42
+
+data:
+  num_energy_bins: 2
+  num_materials: 3
+  patch_size: [11, 128, 128]
+  augment: true
+  patches_per_volume: 200
+  val_patches_per_volume: 64
+
+  real:
+    enabled: true
+    data_root: /media/molloi-lab/2TB4/yishu/phantoms_local
+    vol_shape: [800, 512, 512]
+    vol_tag: "512x512x800"
+    voxel_pitch: [0.2, 0.625, 0.625]
+    train_phantoms: []
+    val_phantoms:   []
+    test_phantoms:  []
+
+  synthetic:
+    enabled: false
+    num_train_volumes: 2
+    num_val_volumes: 1
+    vol_size: [2, 32, 64, 64]
+
+model:
+  encoder_channels: [32, 64, 128, 256, 512]
+  decoder_channels: [256, 128, 64, 32]
+  search_window_xy: 9
+  search_window_z: 11
+  num_neighbors: 20
+  ecc_hidden_dim: 64
+  alpha_z: 1.0
+  beta_xy: 0.5                 # xy cheaper -> select more in-plane neighbors
+  voxel_pitch: [0.2, 0.625, 0.625]
+  normalize_dist: true
+  use_checkpoint: false
+  lnfa_min_stage: 2
+  softplus_beta: 1.0
+
+loss:
+  perc_type: lpips_alex
+  lambda_0: 1.0
+  lambda_1: 0.21
+  lambda_2: 0.79
+  tv_lambda: 0.5
+  num_sample_slices: 8
+  alpha_water_l2: 0.0
+  beta_water_tv_l2: 0.0
+  iodine_weight: 1.0
+
+training:
+  batch_size: 1
+  learning_rate: 1.0e-4
+  num_epochs: 100
+  lr_decay_gamma: 0.99
+  val_every: 1
+  save_best: true
+  num_workers: 8
+  persistent_workers: true
+  prefetch_factor: 4
+  device: auto
+  amp: true
+  amp_dtype: bf16
+  early_stop_patience: 15
+  memory_fraction: 0.5

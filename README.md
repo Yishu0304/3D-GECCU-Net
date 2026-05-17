@@ -1,169 +1,193 @@
-# 3D GECCU-net — Perceptual Loss Comparison
+# 3D CSA-GECU-Net
 
-Engineered project for comparing **4 perceptual loss configurations + 1
-ablation** on a 3D Graph Edge-Conditioned Convolution U-net for multi-energy
-CT material decomposition.
+Cross-Slice-Aware Graph Edge-Conditioned U-Net for **dual-energy CT
+multi-material decomposition** (water / calcium / iodine), trained and
+evaluated on XCAT phantom DECT simulations.
 
-## Experiments
+---
 
-| # | Config | Perceptual loss | Non-local distance |
-|---|--------|----------------|-------------------|
-| 1 | `exp1_vgg19_baseline.yaml`   | naive VGG-19 feature MSE (original notebook)          | z-weighted (α=1, β=9) |
-| 2 | `exp2_lpips_vgg.yaml`        | LPIPS with VGG-16 + learned calibration               | z-weighted (α=1, β=9) |
-| 3 | `exp3_lpips_alex.yaml`       | LPIPS with AlexNet + learned calibration (paper best) | z-weighted (α=1, β=9) |
-| 4 | `exp4_lpips_squeeze.yaml`    | LPIPS with SqueezeNet + learned calibration           | z-weighted (α=1, β=9) |
-| 5 | `exp5_ablation_iso.yaml`     | [winner of exp1~4]                                    | **isotropic (α=1, β=1)** |
+## Latest results (6-round MCCV, n = 30 test phantoms)
 
-Everything else — model architecture, training schedule, L1 and TV
-coefficients, data — is held constant across experiments so perceptual loss
-and distance metric are the only variables.
+| Aggregate | Per-material PSNR | Per-material Dice |
+|---|---|---|
+| **PSNR 20.82 ± 1.39 dB** | water 16.24 dB | water 0.86 |
+| **SSIM 0.864 ± 0.026** | calcium 29.62 dB | calcium 0.86 |
+| FSIM 0.974 ± 0.010 | **iodine 23.02 dB** | **iodine 0.72** |
+| LPIPS-VGG 0.275 ± 0.020 | | |
 
-## Quick start
+vs. LSQ-volconv direct-inversion baseline: **+6.75 dB aggregate PSNR**;
+**+29.17 dB iodine PSNR**; **30.9× iodine Dice**.
 
-```bash
-# 1. Install dependencies (once)
-pip install -r requirements.txt
+See [`PROGRESS.md`](PROGRESS.md) for full results table and method history.
 
-# 2. Validate the code without any real data (passes in ~2 min on CPU)
-python scripts/smoke_test.py
-
-# 3. (Optional) sanity-check the full train/eval loop on synthetic data
-python scripts/train.py    --config configs/smoke.yaml
-python scripts/evaluate.py --exp-dir results/smoke
-
-# 4. When real data arrives: fill in data globs in exp*.yaml under `data:`
-#    (see "Preparing real data" below), then run:
-python scripts/train.py    --config configs/exp1_vgg19_baseline.yaml
-python scripts/evaluate.py --exp-dir results/exp1_vgg19_baseline
-# ... same for exp2, exp3, exp4
-
-# 5. After exp1~4 finish, pick the winning perceptual loss and edit
-#    configs/exp5_ablation_iso.yaml (set loss.perc_type and loss.lambda_1 to
-#    match the winner). Then run exp5:
-python scripts/train.py    --config configs/exp5_ablation_iso.yaml
-python scripts/evaluate.py --exp-dir results/exp5_ablation_iso
-
-# 6. Open the analysis notebooks
-jupyter lab notebooks/01_compare_results.ipynb
-jupyter lab notebooks/02_visualize_outputs.ipynb
-```
-
-## Preparing real data
-
-Each volume should be a `.npy` file:
-- **Input**: shape `(m, D, H, W)` float32, where `m` = number of energy bins.
-- **Target**: shape `(k, D, H, W)` float32, where `k` = number of basis materials.
-
-Input and target files are paired by **sorted filename order**. Example layout:
-```
-data/
-├── train/
-│   ├── input_000.npy   target_000.npy
-│   ├── input_001.npy   target_001.npy
-│   └── ...
-└── val/
-    ├── input_000.npy   target_000.npy
-    └── ...
-```
-
-Then in each `configs/exp*.yaml`, under `data:`, uncomment and fill:
-```yaml
-data:
-  train_input_glob:  "data/train/input_*.npy"
-  train_target_glob: "data/train/target_*.npy"
-  val_input_glob:    "data/val/input_*.npy"
-  val_target_glob:   "data/val/target_*.npy"
-  # keep synthetic block — it is ignored when all four globs are provided
-```
+---
 
 ## Project layout
 
 ```
-3D_GECCU_net/
-├── src/
-│   ├── models.py       # GECCUNet3D with z-weighted non-local distance (α_z, β_xy)
-│   ├── losses.py       # TVLoss3D, PerceptualLoss3D (baseline), LPIPSLoss3D, HybridLoss3D
-│   ├── datasets.py     # MECT3DDataset + synthetic generator + sliding-window inference
-│   ├── metrics.py      # RMSE, MAE, PSNR, SSIM, LPIPS-eval, edge_l1, TV
-│   └── utils.py        # Config loading, seed, checkpoint, device, JSONL logging
-├── configs/
-│   ├── exp1_vgg19_baseline.yaml
-│   ├── exp2_lpips_vgg.yaml
-│   ├── exp3_lpips_alex.yaml
-│   ├── exp4_lpips_squeeze.yaml
-│   ├── exp5_ablation_iso.yaml
-│   └── smoke.yaml      # tiny config for end-to-end CPU validation
-├── scripts/
-│   ├── smoke_test.py   # runs in ~2 min, no real data needed
-│   ├── train.py        # python scripts/train.py --config configs/expN.yaml
-│   └── evaluate.py     # python scripts/evaluate.py --exp-dir results/expN
+3D-GECCU-Net/
+├── src/                          # Core code
+│   ├── models.py                 # CSA-GECU-Net (z-weighted non-local + ECC + U-Net)
+│   ├── losses.py                 # L1 + per-material LPIPS + TV
+│   ├── datasets.py               # Real (XCAT phantom) + synthetic loaders
+│   ├── metrics.py                # RMSE, MAE, PSNR, SSIM, FSIM, Dice, LPIPS-eval, line profiles
+│   └── utils.py
+│
+├── configs/                      # 3 active configs (others archived in old/)
+│   ├── 5.3_sweep02.yaml          # FINAL paper config (used by current MCCV)
+│   ├── lineprofiles.yaml         # 4 line-profile sample positions
+│   ├── smoke.yaml                # smoke-test mini-config
+│   └── old/                      # 18 archived hyperparameter-sweep configs
+│
+├── scripts/                      # Active entry points (others archived in old/)
+│   ├── train.py                  # main training
+│   ├── evaluate.py               # sliding-window inference + per-volume metrics
+│   ├── run_mccv.py               # Monte-Carlo CV orchestrator
+│   ├── baseline_lsq.py           # LSQ-volconv direct-inversion baseline
+│   ├── baseline_xue2017.py       # Xue 2017 statistical decomposition baseline
+│   ├── viz_lineprofile_locations.py   # overlay line positions on GT slices
+│   ├── viz_lineprofile_recolor.py     # re-render line profiles with matched colors
+│   ├── smoke_test.py             # quick CPU sanity check
+│   ├── warm_cache.py             # pre-warm Linux page cache before training
+│   ├── material_decomp_gt.py     # 3-channel GT generator (XCAT label phantom → density maps)
+│   ├── material_decomp_gt_v2.py  # 6-channel GT generator (extended materials)
+│   └── old/                      # 6 archived sweep / k-fold scripts
+│
 ├── notebooks/
 │   ├── 01_compare_results.ipynb
 │   └── 02_visualize_outputs.ipynb
-├── results/            # auto-created per-experiment directories
-│   └── <exp_name>/
-│       ├── config_used.yaml
-│       ├── checkpoints/{best,last}_model.pth
-│       ├── logs/{train_log,eval_per_volume}.jsonl
-│       ├── metrics.json
-│       └── summary.json
-├── requirements.txt
-├── PROGRESS.md
-└── README.md
+│
+└── results/                      # Per-experiment output directories
+    ├── 5.3_sweep02_newlambda/                 # CURRENT MCCV (12 GB, 6 rounds × checkpoints + previews)
+    ├── 5.3_sweep02_newlambda_summary/         # paper-ready summary (2.3 MB, aggregate.json + splits)
+    ├── baseline_lsq_volconv_test/             # LSQ on female_pt106
+    ├── baseline_lsq_male_pt155/               # LSQ on male_pt155
+    ├── baseline_xue2017_full/                 # Xue 2017 baseline (multi-phantom)
+    ├── baseline_xue2017_demo_v2/              # Xue 2017 demo on female_pt106
+    └── viz/                                    # standalone visualization outputs
 ```
 
-## Key design choices
+---
 
-### Why the z-weighted non-local distance?
+## Quick start
 
-In this 3D CT context, `z` is the slice axis. The local convolution branches
-(3×3×3, 5×5×5, 7×7×7) already cover xy-plane correlations densely. The
-non-local branch should contribute **cross-slice** context. The anisotropic
-weighted distance
+```bash
+# 1. Install dependencies
+pip install -r requirements.txt
 
+# 2. Sanity check (CPU, ~2 min)
+python scripts/smoke_test.py
+python scripts/train.py    --config configs/smoke.yaml
+python scripts/evaluate.py --exp-dir results/smoke
+
+# 3. Train one round of the paper config
+python scripts/train.py --config configs/5.3_sweep02.yaml
+python scripts/evaluate.py --exp-dir results/5.3_sweep02
+
+# 4. Full 6-round MCCV (multi-GPU, takes ~5 days on 3× RTX 4090)
+python scripts/run_mccv.py \
+    --config configs/5.3_sweep02.yaml \
+    --num-rounds 6 \
+    --test-size 5 --val-size 5 \
+    --max-overlap 2 \
+    --gpus 2 3 4 --slots-per-gpu 2
+
+# 5. Baselines (CPU)
+python scripts/baseline_lsq.py \
+    --phantoms female_pt106 male_pt155 \
+    --data-root /path/to/phantoms \
+    --out-dir results/baseline_lsq \
+    --volume-conservation        # adds vol-cons constraint, body mask is auto
+
+python scripts/baseline_xue2017.py \
+    --phantoms female_pt106 \
+    --data-root /path/to/phantoms \
+    --out-dir results/baseline_xue2017
 ```
-d_weighted = sqrt(α_z · dz² + β_xy · (dy² + dx²))
+
+---
+
+## Data format
+
+GT material decomposition raw files (one per material, float32):
+```
+{data_root}/material_decomp_gt_iodine/
+├── {phantom_id}_water_512x512x800.raw
+├── {phantom_id}_calcium_512x512x800.raw
+└── {phantom_id}_iodine_512x512x800.raw
 ```
 
-with `α_z=1, β_xy=9` makes xy-displacement 3× more expensive during ranking,
-so the top-N closest non-local voxels concentrate along the z-axis.
+Energy-bin attenuation files (HU, float32):
+```
+{data_root}/80kvp_iodine/{phantom_id}_512x512x800.raw
+{data_root}/140kvp_iodine/{phantom_id}_512x512x800.raw
+```
 
-Setting `β_xy=1` recovers the original isotropic behavior (this is what `exp5`
-tests). Setting `α_z=1.0, β_xy=1.0` completely reverts to the notebook's
-original behavior — all existing state_dicts remain compatible.
+Each `.raw` is 800 × 512 × 512 voxels of `float32`.
 
-### Why these specific perceptual loss variants?
+---
 
-Zhang et al. (CVPR 2018) showed that:
-- All three backbones (VGG-16, AlexNet, SqueezeNet) work well "off-the-shelf".
-- Adding a small learned linear calibration (LPIPS) gives additional gains.
-- AlexNet narrowly wins in their experiments (and is also 6× faster than VGG).
+## Method summary
 
-By including all four perceptual configurations plus the original naive
-VGG-19 baseline as a control, the ablation cleanly answers:
-1. "Does LPIPS calibration help vs. raw features?" (compare exp1 vs. exp2)
-2. "Which backbone is best?" (compare exp2 vs. exp3 vs. exp4)
-3. "Does z-weighted distance help?" (compare winner vs. exp5)
+**CSA-GECU-Net** = Cross-Slice-Aware Graph Edge-Conditioned U-Net.
+
+Three architectural ideas:
+
+1. **Cross-slice non-local feature extractor** — for each voxel, finds top-N
+   nearest neighbours within an anisotropic search window (`α_z=1, β_xy=1.5`)
+   biased toward longer z-range, then aggregates their features. Captures
+   inter-slice dependencies missed by 3D convolutions alone.
+
+2. **Edge-conditioned ECC graph block** — message-passing layer where edge
+   features (relative position + voxel intensity difference) modulate
+   neighbour aggregation, letting the network adapt to local anatomy.
+
+3. **3D U-Net backbone** — encoder/decoder with skip connections; the above
+   modules attach at the deepest stages where context matters most.
+
+**Training loss:** weighted L1 + per-material LPIPS-AlexNet (5× iodine boost) +
+3D TV. λ values balanced to 50/30/20 contribution split (`λ_L1=1.0,
+λ_perc=0.054, λ_TV=1.16`).
+
+**Evaluation protocol:** 6-round Monte Carlo cross-validation (test 5,
+val 5, train 44 phantoms per round; cross-round test overlap ≤ 2). Metrics
+computed inside body mask (excludes air voxels) for RMSE / MAE / PSNR / Dice;
+SSIM / FSIM / edge_L1 / TV computed on full volume.
+
+---
 
 ## Useful flags
 
 ```bash
-# override device for Mac testing (MPS doesn't support Conv3D)
-python scripts/train.py --config configs/expN.yaml --device cpu
+# CPU-only override (Mac MPS doesn't support Conv3D)
+python scripts/train.py --config configs/5.3_sweep02.yaml --device cpu
 
-# limit epochs for quick inspection
-python scripts/train.py --config configs/expN.yaml --max-epochs 5
+# Limit epochs for inspection
+python scripts/train.py --config configs/5.3_sweep02.yaml --max-epochs 5
 
-# resume from a checkpoint
-python scripts/train.py --config configs/expN.yaml --resume results/expN/checkpoints/last_model.pth
+# Resume from checkpoint
+python scripts/train.py --config configs/5.3_sweep02.yaml \
+    --resume results/5.3_sweep02/checkpoints/last_model.pth
 
-# evaluate with a different LPIPS backbone (eval must differ from training)
-python scripts/evaluate.py --exp-dir results/exp3_lpips_alex --lpips-eval-net vgg
+# Eval with different LPIPS backbone (must differ from training loss)
+python scripts/evaluate.py --exp-dir results/5.3_sweep02 --lpips-eval-net vgg
+
+# LSQ baseline display option: keep air voxels visible (default masks them)
+python scripts/baseline_lsq.py --body-mask none ...
 ```
+
+---
 
 ## References
 
 - Shi et al., "Multi-energy CT material decomposition using graph model
-  improved CNN", MBEC 2024 — original 2D GECCU-net paper.
+  improved CNN", **MBEC 2024** — original 2D GECCU-net.
+- Xue et al., "Statistical image-domain multimaterial decomposition for
+  dual-energy CT", **Med. Phys. 2017** — statistical baseline (`baseline_xue2017.py`).
+- Niu et al., "Iterative image-domain decomposition for dual-energy CT",
+  **Med. Phys. 2014** — TV-regularized 2-material baseline.
 - Zhang et al., "The Unreasonable Effectiveness of Deep Features as a
-  Perceptual Metric", CVPR 2018 — LPIPS and BAPPS dataset.
+  Perceptual Metric", **CVPR 2018** — LPIPS metric.
+- Liu et al., "Quantitative imaging of element composition and mass fraction
+  using dual-energy CT", **Med. Phys. 2009** — volume-conservation constraint
+  used in `baseline_lsq.py`.

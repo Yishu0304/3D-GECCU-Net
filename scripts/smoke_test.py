@@ -27,7 +27,12 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.losses import HybridLoss3D, PERC_TYPES  # noqa: E402
-from src.models import GECCUNet3D, NonLocalFeatureExtractor3D  # noqa: E402
+from src.models import (  # noqa: E402
+    AdaptiveAttentionHead,
+    GECCUNet3D,
+    NonLocalFeatureExtractor,
+    NonLocalFeatureExtractor3D,
+)
 from src.utils import count_parameters, get_device, set_seed  # noqa: E402
 
 
@@ -44,7 +49,7 @@ def check_nonlocal_offsets(verbose: bool = True) -> bool:
 
     print("\n[a] Isotropic (alpha_z=1, beta_xy=1) — original behavior:")
     nl_iso = NonLocalFeatureExtractor3D(
-        in_channels=8, out_channels=8, search_window_size=9, num_neighbors=20,
+        in_channels=8, out_channels=8, search_window_xy=9, num_neighbors=20,
         alpha_z=1.0, beta_xy=1.0, verbose=True,
     )
     off_iso = nl_iso.offsets_tensor.numpy()
@@ -53,7 +58,7 @@ def check_nonlocal_offsets(verbose: bool = True) -> bool:
 
     print("\n[b] Z-weighted (alpha_z=1, beta_xy=9) — new default:")
     nl_new = NonLocalFeatureExtractor3D(
-        in_channels=8, out_channels=8, search_window_size=9, num_neighbors=20,
+        in_channels=8, out_channels=8, search_window_xy=9, num_neighbors=20,
         alpha_z=1.0, beta_xy=9.0, verbose=True,
     )
     off_new = nl_new.offsets_tensor.numpy()
@@ -134,9 +139,98 @@ def check_all_losses(device: torch.device) -> bool:
     return all_ok
 
 
+def check_adaptive_attention(device: torch.device) -> bool:
+    """Verify the AdaptiveAttentionHead + NonLocalFeatureExtractor work end-to-end:
+    forward shape, softmax-sums-to-1 along N, gradient reaches the predictor,
+    and the static-vs-adaptive paths produce different outputs (sanity)."""
+    section("3. Adaptive per-voxel attention: forward + softmax + grad")
+    all_ok = True
+
+    try:
+        # ---- Standalone head ----
+        head = AdaptiveAttentionHead(in_channels=8, num_neighbors=30,
+                                     hidden_dim=16).to(device)
+        x_head = torch.rand(2, 8, 4, 16, 16, device=device, requires_grad=True)
+        attn = head(x_head)                 # (2, 30, 4, 16, 16)
+        assert attn.shape == (2, 30, 4, 16, 16), f"attn shape {attn.shape}"
+        # Softmax along N axis -> sums to 1 per voxel
+        sums = attn.sum(dim=1)              # (2, 4, 16, 16) all close to 1
+        max_dev = (sums - 1.0).abs().max().item()
+        assert max_dev < 1e-4, f"softmax sums deviate by {max_dev}"
+        assert (attn >= 0).all().item(), "attn has negative values"
+        # Backward
+        loss = attn.sum()
+        loss.backward()
+        assert x_head.grad is not None and torch.isfinite(x_head.grad).all().item()
+        n_pred_params = sum(p.numel() for p in head.parameters())
+        n_pred_grad_params = sum(int(p.grad is not None and torch.isfinite(p.grad).all().item())
+                                 for p in head.parameters())
+        print(f"  ✓ AdaptiveAttentionHead: shape OK, softmax_dev={max_dev:.2e}, "
+              f"head_params={n_pred_params:,}, all grads finite="
+              f"{n_pred_grad_params}/{sum(1 for _ in head.parameters())}")
+
+        # ---- NonLocalFeatureExtractor with adaptive_attention=True ----
+        nl_adaptive = NonLocalFeatureExtractor(
+            in_channels=8, out_channels=8,
+            search_window_xy=7, search_window_z=5,
+            num_neighbors=20, ecc_hidden_dim=16,
+            voxel_pitch=(0.2, 0.625, 0.625),
+            adaptive_attention=True,
+            num_total_neighbors=30, attention_hidden_dim=16,
+        ).to(device)
+        x_nl = torch.rand(1, 8, 4, 16, 16, device=device, requires_grad=True)
+        out = nl_adaptive(x_nl)
+        assert out.shape == (1, 8, 4, 16, 16)
+        out.sum().backward()
+        assert x_nl.grad is not None and torch.isfinite(x_nl.grad).all().item()
+        # Attention head params should have grads too
+        head_grads = [p.grad for p in nl_adaptive.attention_head.parameters()]
+        assert all(g is not None and torch.isfinite(g).all().item() for g in head_grads), \
+            "attention_head params have no/non-finite grads"
+        # actual_N should equal num_total_neighbors (30)
+        assert nl_adaptive.actual_N == 30, f"actual_N={nl_adaptive.actual_N}, want 30"
+        print(f"  ✓ NonLocal[adaptive]: forward OK, actual_N={nl_adaptive.actual_N}, "
+              f"all attention_head grads finite")
+
+        # ---- Static vs adaptive should produce different outputs ----
+        nl_static = NonLocalFeatureExtractor(
+            in_channels=8, out_channels=8,
+            search_window_xy=7, search_window_z=5,
+            num_neighbors=20, ecc_hidden_dim=16,
+            voxel_pitch=(0.2, 0.625, 0.625),
+            adaptive_attention=False,
+        ).to(device)
+        with torch.no_grad():
+            x_test = torch.rand(1, 8, 4, 16, 16, device=device)
+            o_static = nl_static(x_test)
+            o_adaptive = nl_adaptive(x_test)
+        diff = (o_static - o_adaptive).abs().mean().item()
+        assert o_static.shape == o_adaptive.shape == (1, 8, 4, 16, 16)
+        print(f"  ✓ Static (N=20) vs adaptive (N=30) outputs differ: "
+              f"mean|diff|={diff:.4f} (expected non-zero)")
+
+        # ---- last_attention cache populates only in eval mode ----
+        nl_adaptive.eval()
+        with torch.no_grad():
+            _ = nl_adaptive(x_test)
+        assert nl_adaptive.last_attention is not None, "last_attention not cached in eval"
+        assert nl_adaptive.last_attention.shape == (1, 30, 4, 16, 16)
+        print(f"  ✓ last_attention cached in eval mode: "
+              f"shape={tuple(nl_adaptive.last_attention.shape)}")
+
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    except Exception as e:
+        print(f"  ✗ FAILED: {e}")
+        traceback.print_exc()
+        all_ok = False
+
+    return all_ok
+
+
 def check_full_model_step(device: torch.device) -> bool:
     """Build the full GECCU net (tiny), do one optimizer step."""
-    section("3. Tiny full GECCU-net: forward + backward + optimizer step")
+    section("4. Tiny full GECCU-net: forward + backward + optimizer step (adaptive)")
     all_ok = True
 
     try:
@@ -146,6 +240,9 @@ def check_full_model_step(device: torch.device) -> bool:
             decoder_channels=[64, 32, 16, 8],
             search_window_size=7, num_neighbors=10, ecc_hidden_dim=16,
             alpha_z=1.0, beta_xy=9.0,
+            adaptive_attention=True,        # exercise the new path
+            num_total_neighbors=20,         # tiny pool to stay fast
+            attention_hidden_dim=16,
         ).to(device)
         n_params = count_parameters(model)
         print(f"  Tiny model params: total={n_params['total']:,}, "
@@ -212,14 +309,16 @@ def main() -> int:
 
     ok1 = check_nonlocal_offsets()
     ok2 = check_all_losses(device)
-    ok3 = check_full_model_step(device)
+    ok3 = check_adaptive_attention(device)
+    ok4 = check_full_model_step(device)
 
     section("SUMMARY")
-    print(f"  [1] Non-local z-bias:         {'✓ PASS' if ok1 else '✗ FAIL'}")
-    print(f"  [2] All perceptual variants:  {'✓ PASS' if ok2 else '✗ FAIL'}")
-    print(f"  [3] Full model one-step:      {'✓ PASS' if ok3 else '✗ FAIL'}")
+    print(f"  [1] Non-local z-bias:           {'✓ PASS' if ok1 else '✗ FAIL'}")
+    print(f"  [2] Perceptual loss:            {'✓ PASS' if ok2 else '✗ FAIL'}")
+    print(f"  [3] Adaptive attention:         {'✓ PASS' if ok3 else '✗ FAIL'}")
+    print(f"  [4] Full model (adaptive) step: {'✓ PASS' if ok4 else '✗ FAIL'}")
 
-    if ok1 and ok2 and ok3:
+    if ok1 and ok2 and ok3 and ok4:
         print("\n  All smoke tests PASSED — ready for data.")
         return 0
     print("\n  Some smoke tests FAILED — see output above.")

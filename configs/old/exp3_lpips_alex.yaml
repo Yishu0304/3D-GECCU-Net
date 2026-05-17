@@ -1,0 +1,89 @@
+# Main production config: 3D-GECCU-net with LPIPS-AlexNet perceptual loss.
+# Used by scripts/run_mccv.py — phantom lists below are placeholders;
+# run_mccv.py overrides them per round.
+#
+# Distance metric notes:
+#   - voxel_pitch (z, y, x) gives mm scale for non-local distance computation (A)
+#   - normalize_dist=true rescales distances to [0, 1] before ECC (B)
+#   - alpha_z=1.0, beta_xy=9.0 are now in MM-SQUARED units. Physical meaning:
+#       d² = α·dz²(mm) + β·dxy²(mm)
+#       β=9 → "1 mm in xy costs the same as 3 mm in z" (3× z-bias)
+
+exp_name: exp3_lpips_alex
+seed: 42
+
+data:
+  num_energy_bins: 2          # 80 kVp + 140 kVp
+  num_materials: 3            # water, calcium (HA), iodine
+  patch_size: [32, 64, 64]
+  augment: true
+  patches_per_volume: 200     # random patches per phantom per epoch (training)
+  val_patches_per_volume: 64  # val: deterministic, fixed locations
+
+  real:
+    enabled: true
+    data_root: /media/molloi-lab/2TB4/yishu/phantoms_local   # local NVMe (was: SMB mount)
+    vol_shape: [800, 512, 512]
+    vol_tag: "512x512x800"
+    voxel_pitch: [0.2, 0.625, 0.625]   # mm: (z, y, x)
+    # The following lists are overwritten per-round by run_mccv.py.
+    train_phantoms: []
+    val_phantoms:   []
+    test_phantoms:  []
+
+  # Synthetic mode kept for smoke_test.py (uses default isotropic voxel_pitch).
+  synthetic:
+    enabled: false
+    num_train_volumes: 2
+    num_val_volumes: 1
+    vol_size: [2, 32, 64, 64]
+
+model:
+  encoder_channels: [32, 64, 128, 256, 512]
+  decoder_channels: [256, 128, 64, 32]
+  search_window_size: 9
+  num_neighbors: 10
+  ecc_hidden_dim: 64
+  alpha_z: 1.0
+  beta_xy: 1.0                # ISOTROPIC — screen_beta_v3 confirmed beta=1 wins
+                              # (val loss 0.0279 @ beta=1 vs 0.0343 @ beta=9, ~19% lower)
+  voxel_pitch: [0.2, 0.625, 0.625]   # mm: (z, y, x) — must match data.real.voxel_pitch
+  normalize_dist: true        # rescale distances to [0, 1] for ECC
+  # Architecture is now: stacked-k=3 (dilation 1/2/3) multi-scale + separable
+  # ECC + LNFA only on deep stages (>= lnfa_min_stage). Memory peak is far
+  # smaller than the original kernel=3/5/7 dense-ECC model, so:
+  #   - use_checkpoint=false   (saves the 25% recompute overhead)
+  #   - lnfa_min_stage=2       (skip LNFA at stage 0 and 1; ~50% memory cut)
+  use_checkpoint: false
+  lnfa_min_stage: 2
+
+loss:
+  perc_type: lpips_alex
+  lambda_0: 1.0               # L1
+  lambda_1: 0.0025            # perceptual (LPIPS-Alex magnitude)
+  lambda_2: 0.13              # TV
+  tv_lambda: 0.5
+  num_sample_slices: 8
+
+training:
+  batch_size: 1               # per-process; with parallel 2 procs/GPU, total = 2/GPU
+  learning_rate: 1.0e-4
+  num_epochs: 100
+  lr_decay_gamma: 0.99
+  val_every: 1
+  save_best: true
+  num_workers: 8              # bumped from 2: with page-cache pre-warm, data
+                              # is in RAM; more workers feed GPU in parallel.
+                              # See scripts/warm_cache.py for the pre-warm step.
+  persistent_workers: true    # don't fork+kill workers each epoch (keeps
+                              # memmap fds + numpy state alive across epochs).
+  prefetch_factor: 4          # each worker buffers 4 batches ahead of GPU
+                              # → with 8 workers, 32 batches in pipeline.
+  device: auto                # ignored under torchrun; CUDA is forced
+  amp: true                   # mixed-precision autocast
+  amp_dtype: bf16             # bf16: same Tensor Core throughput as fp16 on
+                              # RTX 4090 + Ampere, full fp32 dynamic range,
+                              # no GradScaler overhead, more numerically stable.
+  early_stop_patience: 15     # stop after N val rounds with no improvement
+  memory_fraction: 0.5        # 2 procs/GPU for run_mccv parallel mode
+                              # (each proc gets 50% of 23 GB RTX 4090)

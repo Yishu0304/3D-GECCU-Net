@@ -1,0 +1,173 @@
+exp_name: 5.3_sweep02_t2t3/round03_pilot
+seed: 42
+data:
+  num_energy_bins: 2
+  num_materials: 3
+  patch_size:
+  - 11
+  - 128
+  - 128
+  augment: true
+  patches_per_volume: 200
+  val_patches_per_volume: 64
+  real:
+    enabled: true
+    data_root: /media/molloi-lab/2TB4/yishu/phantoms_local
+    vol_shape:
+    - 800
+    - 512
+    - 512
+    vol_tag: 512x512x800
+    # Train in MASS DENSITY (g/cm^3), matching UNet baseline. Volume-fraction
+    # and HU metrics are derived at eval time from the mass-density prediction
+    # (no impact on training). Iodine convergence is much easier in mass
+    # density (target range 0~3e-4 g/cm^3) vs vol fraction (0~6e-5).
+    use_volume_fraction: false
+    pure_density:
+    - 1.0      # water (H2O)
+    - 3.156    # calcium (hydroxyapatite, HA — NIST)
+    - 4.93     # iodine (I2)
+    voxel_pitch:
+    - 0.2
+    - 0.625
+    - 0.625
+    train_phantoms:
+    - female_pt106
+    - female_pt140
+    - female_pt142
+    - female_pt147
+    - female_pt149
+    - female_pt151
+    - female_pt152
+    - female_pt153
+    - female_pt162
+    - female_pt166
+    - female_pt170
+    - female_pt175
+    - female_pt176
+    - female_pt182
+    - female_pt71
+    - female_pt76
+    - female_pt86
+    - female_pt98
+    - female_pt99
+    - male_pt108
+    - male_pt118
+    - male_pt128
+    - male_pt139
+    - male_pt141
+    - male_pt144
+    - male_pt146
+    - male_pt150
+    - male_pt159
+    - male_pt163
+    - male_pt168
+    - male_pt169
+    - male_pt171
+    - male_pt173
+    - male_pt178
+    - male_pt180
+    - male_pt184
+    - male_pt196
+    - male_pt200
+    - male_pt201
+    - male_pt77
+    - male_pt80
+    - male_pt93
+    - male_pt96
+    - vmale_50
+    val_phantoms:
+    - female_pt117
+    - female_pt143
+    - female_pt89
+    - male_pt154
+    - male_pt92
+    test_phantoms:
+    - male_pt145
+    - male_pt155
+    - male_pt164
+    - male_pt167
+    - vfemale_50
+  synthetic:
+    enabled: false
+    num_train_volumes: 2
+    num_val_volumes: 1
+    vol_size:
+    - 2
+    - 32
+    - 64
+    - 64
+model:
+  encoder_channels:
+  - 32
+  - 64
+  - 128
+  - 256
+  - 512
+  decoder_channels:
+  - 256
+  - 128
+  - 64
+  - 32
+  search_window_xy: 9
+  search_window_z: 11
+  num_neighbors: 20            # legacy, used only when adaptive_attention=false
+  ecc_hidden_dim: 64
+  alpha_z: 1.0                 # used only when adaptive_attention=false
+  beta_xy: 1.5                 # used only when adaptive_attention=false
+  # Adaptive per-voxel attention over a candidate pool. When true, each voxel
+  # learns a softmax weighting over `num_total_neighbors` candidates (selected
+  # isotropically), letting vessel-like regions emphasize z-axis neighbors and
+  # liver-like regions stay isotropic. Replaces the static (alpha_z, beta_xy)
+  # selection with an anatomy-aware soft selection.
+  adaptive_attention: true
+  num_total_neighbors: 30      # candidate pool size (was effectively 20)
+  attention_hidden_dim: 32     # 1x1x1 Conv3D MLP hidden dim per LNFA
+  voxel_pitch:
+  - 0.2
+  - 0.625
+  - 0.625
+  normalize_dist: true
+  use_checkpoint: false
+  lnfa_min_stage: 2
+  softplus_beta: 1.0
+loss:
+  perc_type: lpips_alex
+  per_material_perc: true
+  perc_water_weight: 1.0
+  perc_calcium_weight: 1.0
+  perc_iodine_weight: 5.0
+  lambda_0: 1.0
+  lambda_1: 0.054
+  lambda_2: 1.16
+  tv_lambda: 0.5
+  num_sample_slices: 8
+  alpha_water_l2: 1.0
+  beta_water_tv_l2: 0.0
+  # Mass-density training (matches UNet baseline & previous successful 6-round
+  # MCCV). Iodine_weight back to 1.0 — mass-density iodine values (~3e-4) are
+  # 5x larger than vol-fraction (~6e-5), no need to extra-boost.
+  iodine_weight: 1.0
+  # LPIPS per-channel vmax for [0, vmax] -> [-1, 1] normalization. Mass-
+  # density values matching paper Fig 3 display window.
+  per_material_vmax:
+  - 1.2       # water  (paper display window)
+  - 0.13      # calcium
+  - 3.0e-4    # iodine
+training:
+  batch_size: 1
+  learning_rate: 0.0001
+  num_epochs: 100
+  lr_decay_gamma: 0.99
+  val_every: 1
+  save_best: true
+  num_workers: 8
+  persistent_workers: true
+  prefetch_factor: 4
+  device: auto
+  amp: true
+  amp_dtype: bf16
+  early_stop_patience: 15
+  memory_fraction: 0.5
+  resolved_device: cuda
+  world_size: 1
