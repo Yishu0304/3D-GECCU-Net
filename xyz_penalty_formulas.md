@@ -17,7 +17,7 @@ c x d fcxdf
 
 ## 1. 物理 motivation
 
-Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,\, 0.625,\, 0.625)\ \text{mm}$：z 方向 slice 间距比 in-plane 像素细约 $3\times$。在 3D non-local 聚合中，邻居 weight 的合理分配应取决于**局部解剖**：
+Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,\thinspace  0.625,\thinspace  0.625)\ \text{mm}$：z 方向 slice 间距比 in-plane 像素细约 $3\times$。在 3D non-local 聚合中，邻居 weight 的合理分配应取决于**局部解剖**：
 
 - **血管**：z 方向细长结构（aorta 直径 ≈ 25 mm，沿 z 长度 ≈ 300 mm，长径比 ≈ 12 : 1）。物理上同 voxel 的相邻 z slice 几乎在同一血管腔内 → 应该多看 z 邻居。
 - **肝脏 parenchyma**：各向同性纹理 → in-plane 与 cross-slice 邻居等价 → weight 应均匀。
@@ -37,7 +37,7 @@ Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,\, 0.625,\, 0.625)\ \text{mm}$�
 ## 2. 符号与单位
 
 - Voxel index 偏移 $(dz, dy, dx)$ — 单位：**voxel**（无量纲整数）
-- Voxel pitch $(p_z, p_y, p_x)$ — 单位：**mm / voxel**；config 值 $(0.2,\, 0.625,\, 0.625)$
+- Voxel pitch $(p_z, p_y, p_x)$ — 单位：**mm / voxel**；config 值 $(0.2,\thinspace  0.625,\thinspace  0.625)$
 - 搜索窗 $K_{xy} = 9$，$K_z = 11$（单位：voxel）
 - 候选池大小 $N_{\text{total}} = 30$
 - Attention head 隐层维度 $h = 32$
@@ -65,21 +65,21 @@ $$
 候选集 $\Omega$（剔除同 slice 的 in-plane $3\times 3$）：
 
 $$
-\Omega \;=\; \bigl\{(dz, dy, dx) \in [-K_z/2,\, K_z/2] \times [-K_{xy}/2,\, K_{xy}/2]^{2}
-\;:\; \neg\,(dz = 0 \wedge |dy| \leq 1 \wedge |dx| \leq 1)\bigr\}
+\Omega \thickspace =\thickspace  \bigl\lbrace(dz, dy, dx) \in [-K_z/2,\thinspace  K_z/2] \times [-K_{xy}/2,\thinspace  K_{xy}/2]^{2}
+\thickspace :\thickspace  \neg\thinspace (dz = 0 \wedge |dy| \leq 1 \wedge |dx| \leq 1)\bigr\rbrace
 $$
 
 候选邻居选择 — 按 **isotropic raw 距离** 排序取 top-$N_{\text{total}}$：
 
 $$
-d_{\text{raw}}(dz, dy, dx) \;=\; \sqrt{\,dz_p^{\,2} + dy_p^{\,2} + dx_p^{\,2}\,}
+d_{\text{raw}}(dz, dy, dx) \thickspace =\thickspace  \sqrt{\thinspace dz_p^{\thinspace 2} + dy_p^{\thinspace 2} + dx_p^{\thinspace 2}\thinspace }
 \quad [\text{mm}]
 $$
 
 $$
-\boxed{\;
-\mathcal{N}_{\text{total}} \;=\; \operatorname*{top-}\!N_{\text{total}}\bigl\{\,d_{\text{raw}}(dz, dy, dx)\,\bigr\}_{(dz, dy, dx) \in \Omega}
-\;}
+\boxed{\thickspace 
+\mathcal{N}_{\text{total}} \thickspace =\thickspace  \mathop{\text{top-}}\limits N_{\text{total}}\bigl\lbrace\thinspace d_{\text{raw}}(dz, dy, dx)\thinspace \bigr\rbrace_{(dz, dy, dx) \in \Omega}
+\thickspace }
 $$
 
 > 来源：models.py:243-275 — `if self.adaptive_attention: sel_alpha, sel_beta = 1.0, 1.0` 强制 isotropic。
@@ -97,30 +97,30 @@ $$
 记 $W^{(1)} \in \mathbb{R}^{h \times C_{\text{in}}}$、$W^{(2)} \in \mathbb{R}^{N_{\text{total}} \times h}$ 为两层 1×1×1 Conv3d 权重（含 bias 略），$\sigma_{0.1}(\cdot) = \mathrm{LeakyReLU}_{0.1}(\cdot)$，$*$ 为 1×1×1 spatial convolution（对每个 voxel 独立等价于全连接）：
 
 $$
-\boxed{\;
-A \;=\; \mathrm{softmax}_{N_{\text{total}}}\!\Bigl(\,W^{(2)} \;*\; \sigma_{0.1}\!\bigl(W^{(1)} \;*\; X\bigr)\,\Bigr)
-\;}
+\boxed{\thickspace 
+A \thickspace =\thickspace  \mathrm{softmax}_{N_{\text{total}}}\negthinspace \Bigl(\thinspace W^{(2)} \thickspace *\thickspace  \sigma_{0.1}\negthinspace \bigl(W^{(1)} \thickspace *\thickspace  X\bigr)\thinspace \Bigr)
+\thickspace }
 $$
 
 #### 不变量
 
 $$
-\sum_{i=1}^{N_{\text{total}}} A_{b, i, d, h, w} \;=\; 1, \qquad
-A_{b, i, d, h, w} \;\geq\; 0
+\sum_{i=1}^{N_{\text{total}}} A_{b, i, d, h, w} \thickspace =\thickspace  1, \qquad
+A_{b, i, d, h, w} \thickspace \geq\thickspace  0
 \quad \forall (b, d, h, w)
 $$
 
 #### 参数量（每 stage）
 
 $$
-\#\theta_{\text{head}}^{(\ell)} \;=\; \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},\, b^{(1)}} \;+\; \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},\, b^{(2)}}
+\#\theta_{\text{head}}^{(\ell)} \thickspace =\thickspace  \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},\thinspace  b^{(1)}} \thickspace +\thickspace  \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},\thinspace  b^{(2)}}
 $$
 
 | Stage | $C_{\text{in}}$ | $\#\theta_{\text{head}}$ |
 |---|---|---|
-| Encoder L2 (lnfa_min_stage) | 128 | $128 \cdot 32 + 32 + 32 \cdot 30 + 30 = 5\,118$ |
-| Encoder L3 | 256 | $9\,246$ |
-| Encoder L4 | 512 | $17\,502$ |
+| Encoder L2 (lnfa_min_stage) | 128 | $128 \cdot 32 + 32 + 32 \cdot 30 + 30 = 5\thinspace 118$ |
+| Encoder L3 | 256 | $9\thinspace 246$ |
+| Encoder L4 | 512 | $17\thinspace 502$ |
 | **总（3 stage × 3 path）** | — | $\sim 96$ K |
 
 > 来源：models.py:123-156（`class AdaptiveAttentionHead`）。Predictor 为 `nn.Conv3d(C_in, h, k=1) → LeakyReLU → nn.Conv3d(h, N_total, k=1)`，softmax 沿 channel 轴归一化。
@@ -134,7 +134,7 @@ $$
 当前 config 用 `normalize_dist = True`：
 
 $$
-\tilde d_i \;=\; \frac{d_{\text{raw}}(\text{offset}_i)}{\max_{\,j}\, d_{\text{raw}}(\text{offset}_j)}
+\tilde d_i \thickspace =\thickspace  \frac{d_{\text{raw}}(\text{offset}_i)}{\max_{\thinspace j}\thinspace  d_{\text{raw}}(\text{offset}_j)}
 \quad i = 1, \ldots, N_{\text{total}}
 $$
 
@@ -143,27 +143,27 @@ $$
 #### 距离门控
 
 $$
-g_i \;=\; \mathrm{MLP}_{\text{edge}}(\tilde d_i) \;\in\; \mathbb{R}^{C_{\text{in}}}
+g_i \thickspace =\thickspace  \mathrm{MLP}_{\text{edge}}(\tilde d_i) \thickspace \in\thickspace  \mathbb{R}^{C_{\text{in}}}
 $$
 
 $$
-\mathrm{MLP}_{\text{edge}} :\; \mathbb{R}^{1} \;\xrightarrow{\,64\,}\; \mathbb{R}^{64} \;\xrightarrow{\,\text{ReLU}\,}\; \mathbb{R}^{64} \;\xrightarrow{\,\text{ReLU}\,}\; \mathbb{R}^{C_{\text{in}}}
+\mathrm{MLP}_{\text{edge}} :\thickspace  \mathbb{R}^{1} \thickspace \xrightarrow{\thinspace 64\thinspace }\thickspace  \mathbb{R}^{64} \thickspace \xrightarrow{\thinspace \text{ReLU}\thinspace }\thickspace  \mathbb{R}^{64} \thickspace \xrightarrow{\thinspace \text{ReLU}\thinspace }\thickspace  \mathbb{R}^{C_{\text{in}}}
 $$
 
 #### Attention 加权聚合（**核心改动**）
 
 $$
-\boxed{\;
-h_c \;=\; \sum_{i=1}^{N_{\text{total}}} A_{c, i}\,\bigl(g_i \;\odot\; f_{q_i}\bigr)
-\;\in\; \mathbb{R}^{C_{\text{in}}}
-\;}
+\boxed{\thickspace 
+h_c \thickspace =\thickspace  \sum_{i=1}^{N_{\text{total}}} A_{c, i}\thinspace \bigl(g_i \thickspace \odot\thickspace  f_{q_i}\bigr)
+\thickspace \in\thickspace  \mathbb{R}^{C_{\text{in}}}
+\thickspace }
 $$
 
 #### 线性投影到输出 channel
 
 $$
-y_c \;=\; W_{\text{proj}}\,h_c \;+\; b
-\;\in\; \mathbb{R}^{C_{\text{out}}}
+y_c \thickspace =\thickspace  W_{\text{proj}}\thinspace h_c \thickspace +\thickspace  b
+\thickspace \in\thickspace  \mathbb{R}^{C_{\text{out}}}
 $$
 
 #### 逐项符号
@@ -192,7 +192,7 @@ $A_{c, i}$ 自适应地为每个 voxel 选邻居：
 ## 7. Non-local block 输出（接 BN + LeakyReLU）
 
 $$
-z_c \;=\; \mathrm{LeakyReLU}_{0.1}\!\bigl(\mathrm{BN}_{3D}(y_c)\bigr)
+z_c \thickspace =\thickspace  \mathrm{LeakyReLU}_{0.1}\negthinspace \bigl(\mathrm{BN}_{3D}(y_c)\bigr)
 $$
 
 > 来源：models.py:351-353
@@ -204,21 +204,21 @@ $$
 为了量化 "attention 是否真的偏 z 方向"，定义：
 
 $$
-\boxed{\;
-\rho_{\text{z-bias}}(c) \;=\; \frac{\displaystyle\sum_{i=1}^{N_{\text{total}}} A_{c, i}\, |dz_{p, i}|}
-                                {\displaystyle\sum_{i=1}^{N_{\text{total}}} A_{c, i}\, |dxy_{p, i}|}
-\;\in\; \mathbb{R}_{\geq 0}
-\;}
+\boxed{\thickspace 
+\rho_{\text{z-bias}}(c) \thickspace =\thickspace  \frac{\displaystyle\sum_{i=1}^{N_{\text{total}}} A_{c, i}\thinspace  |dz_{p, i}|}
+                                {\displaystyle\sum_{i=1}^{N_{\text{total}}} A_{c, i}\thinspace  |dxy_{p, i}|}
+\thickspace \in\thickspace  \mathbb{R}_{\geq 0}
+\thickspace }
 $$
 
 其中：
 
 $$
-|dz_{p, i}| \;=\; |dz_i \cdot p_z| \quad [\text{mm}]
+|dz_{p, i}| \thickspace =\thickspace  |dz_i \cdot p_z| \quad [\text{mm}]
 $$
 
 $$
-|dxy_{p, i}| \;=\; \sqrt{(dy_i \cdot p_y)^{2} + (dx_i \cdot p_x)^{2}} \quad [\text{mm}]
+|dxy_{p, i}| \thickspace =\thickspace  \sqrt{(dy_i \cdot p_y)^{2} + (dx_i \cdot p_x)^{2}} \quad [\text{mm}]
 $$
 
 #### 物理解读
@@ -231,7 +231,7 @@ $$
 
 #### Numerical bounds
 
-候选池中 $|dz_{p, i}|$ 范围：$\{0.2, 0.4, \ldots, 1.0\}$ mm（由 $K_z = 11,\ p_z = 0.2$）；$|dxy_{p, i}|$ 范围：$\{0.625,\ 0.625\sqrt{2},\ldots\}$ mm。极端情形下 $\rho_{\text{z-bias}} \in [0.32,\ 1.6]$（若 attention 全集中在最远 z offset 或 in-plane offset）。
+候选池中 $|dz_{p, i}|$ 范围：$\lbrace0.2, 0.4, \ldots, 1.0\rbrace$ mm（由 $K_z = 11,\ p_z = 0.2$）；$|dxy_{p, i}|$ 范围：$\lbrace0.625,\ 0.625\sqrt{2},\ldots\rbrace$ mm。极端情形下 $\rho_{\text{z-bias}} \in [0.32,\ 1.6]$（若 attention 全集中在最远 z offset 或 in-plane offset）。
 
 > 来源：scripts/export_attention.py — `compute_zbias_score()`
 
