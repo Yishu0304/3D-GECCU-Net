@@ -72,21 +72,21 @@ $$
 对 $m = 2$ 个有效能量 $E_1 = 49.2$ keV、$E_2 = 94.1$ keV，
 
 $$
-\underbrace{\begin{pmatrix} \mu(E_1) \\ \mu(E_2) \end{pmatrix}}_{\mu \in \mathbb{R}^{m \times 1}}
+\underbrace{\begin{pmatrix} \mu(E_1) \cr \mu(E_2) \end{pmatrix}}_{\mu \in \mathbb{R}^{m \times 1}}
  = 
 \underbrace{\begin{pmatrix}
-(\mu/\rho)_W (E_1) & (\mu/\rho)_{Ca}(E_1) & (\mu/\rho)_I (E_1) \\
+(\mu/\rho)_W (E_1) & (\mu/\rho)_{Ca}(E_1) & (\mu/\rho)_I (E_1) \cr
 (\mu/\rho)_W (E_2) & (\mu/\rho)_{Ca}(E_2) & (\mu/\rho)_I (E_2)
 \end{pmatrix}}_{M \in \mathbb{R}^{m \times k}}
 \cdot
-\underbrace{\begin{pmatrix} \rho_W \\ \rho_{Ca} \\ \rho_I \end{pmatrix}}_{\rho \in \mathbb{R}^{k \times 1}}
+\underbrace{\begin{pmatrix} \rho_W \cr \rho_{Ca} \cr \rho_I \end{pmatrix}}_{\rho \in \mathbb{R}^{k \times 1}}
 $$
 
 代入当前数值（NIST via xraydb，配置见 `scripts/baseline_lsq.py:268-281`）：
 
 $$
 M \approx \begin{pmatrix}
-0.22924 & 0.6076 & 12.86 \\
+0.22924 & 0.6076 & 12.86 \cr
 0.171   & 0.184  & 1.94
 \end{pmatrix}
 \quad [\text{cm}^2/\text{g}]
@@ -235,10 +235,10 @@ $$
 **参数量（每 stage）：**
 
 $$
-\#\theta_{\text{head}}^{(\ell)}  =  \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},  b^{(1)}}  +  \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},  b^{(2)}}
+|\theta_{\text{head}}^{(\ell)}|  =  \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},  b^{(1)}}  +  \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},  b^{(2)}}
 $$
 
-| Stage | $C_{\text{in}}$ | $\#\theta_{\text{head}}$ |
+| Stage | $C_{\text{in}}$ | $|\theta_{\text{head}}|$ |
 |---|---|---|
 | Encoder L2（`lnfa_min_stage`）| 128 | $128 \cdot 32 + 32 + 32 \cdot 30 + 30 = 5 118$ |
 | Encoder L3 | 256 | $9 246$ |
@@ -416,7 +416,7 @@ F  =  \mathrm{LeakyReLU}\bigl(\mathrm{BN}_{2D}(\mathrm{Conv}_{1\times 1}([L ;  N
 $$
 
 $$
-\text{out}  =  F  +  \begin{cases} x & C_{\text{in}} = C_{\text{out}} \\ W_s  x & C_{\text{in}} \neq C_{\text{out}} \end{cases}
+\text{out}  =  F  +  \begin{cases} x & C_{\text{in}} = C_{\text{out}} \cr W_s  x & C_{\text{in}} \neq C_{\text{out}} \end{cases}
 $$
 
 $W_s = \mathrm{Conv2d}_{1\times 1}$（shortcut projection）。
@@ -500,7 +500,7 @@ $$
 Per-channel L1：
 
 $$
-L_1(M)  =  \frac{1}{|\Omega|} \sum_{v \in \Omega} \bigl|\hat M_v - M_v\bigr|,\quad M \in \lbraceW, Ca, I\rbrace
+L_1(M)  =  \frac{1}{|\Omega|} \sum_{v \in \Omega} \bigl|\hat M_v - M_v\bigr|,\quad M \in \lbrace W, Ca, I\rbrace
 $$
 
 $\Omega$ = 当前 patch 的所有 voxel。

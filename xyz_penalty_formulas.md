@@ -113,10 +113,10 @@ $$
 #### 参数量（每 stage）
 
 $$
-\#\theta_{\text{head}}^{(\ell)}  =  \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},  b^{(1)}}  +  \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},  b^{(2)}}
+|\theta_{\text{head}}^{(\ell)}|  =  \underbrace{(C_{\text{in}}^{(\ell)} \cdot h + h)}_{W^{(1)},  b^{(1)}}  +  \underbrace{(h \cdot N_{\text{total}} + N_{\text{total}})}_{W^{(2)},  b^{(2)}}
 $$
 
-| Stage | $C_{\text{in}}$ | $\#\theta_{\text{head}}$ |
+| Stage | $C_{\text{in}}$ | $|\theta_{\text{head}}|$ |
 |---|---|---|
 | Encoder L2 (lnfa_min_stage) | 128 | $128 \cdot 32 + 32 + 32 \cdot 30 + 30 = 5 118$ |
 | Encoder L3 | 256 | $9 246$ |
