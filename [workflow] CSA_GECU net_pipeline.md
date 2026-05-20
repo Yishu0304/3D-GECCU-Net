@@ -134,7 +134,7 @@ Cross-Slice-Aware Graph Edge-Conditioned U-Net/
 
 ### 3.1 输入
 
-XCAT phantom 包含 organ-level label volume（uint8，$1600 \times 1400 \times 934$ ish）+ 每 label 的 element composition + tissue density 表（transcribed from `GE_liver.jl` lines 82-149）。
+XCAT phantom 包含 organ-level label volume（uint8， $1600 \times 1400 \times 934$ ish）+ 每 label 的 element composition + tissue density 表（transcribed from `GE_liver.jl` lines 82-149）。
 
 ### 3.2 Pipeline
 
@@ -189,7 +189,7 @@ Per-phantom 目录下 `water_512x512x800.raw`, `calcium_512x512x800.raw`, `iodin
 | DDP / device 决议 | `scripts/train.py:287-309` | env `RANK`/`WORLD_SIZE` | `device`, `use_ddp` flag |
 | Result dir 创建 | `scripts/train.py:316-331` | results-root + exp_name | `result_dir/` + `logs/`, `checkpoints/` |
 | Data loader build | `scripts/train.py:337-365` | `cfg["data"]` | `DataLoader(train)`, `DataLoader(val)` |
-| Model build | `scripts/train.py:371-379` | `cfg["model"]` | `GECCUNet3D` on device |
+| Model build | `scripts/train.py:371-379` | `cfg["model"]` | `GECCUNet2D` on device |
 | Loss build | `scripts/train.py:382` | `cfg["loss"]` | `HybridLoss3D` |
 | Optimizer / sched / scaler | `scripts/train.py:389-397` | model params, lr | Adam + ExponentialLR + (Optional) GradScaler |
 | Training loop | `scripts/train.py:420-521` | model + loaders + loss | per-epoch JSONL log + best/last ckpt |
@@ -229,7 +229,7 @@ __getitem__(idx)        src/datasets.py:340-372
 
 - Per phantom: `patches_per_volume = 200` train, `64` val
 - 45 train phantom × 200 = 9000 patch / epoch
-- Patch shape: $(2, 11, 128, 128) + (3, 11, 128, 128)$，~3.3 MB（fp32）
+- Patch shape: $(2, 11, 128, 128) + (3, 11, 128, 128)$ ，~3.3 MB（fp32）
 
 ### 5.3 模型 forward（`src/models.py`）
 
@@ -550,11 +550,11 @@ xue_decompose(mu_low, mu_high, ...)    scripts/baseline_xue2017.py:637-731
 
 ## 11. 关键约定 / invariant
 
-1. **Channel order：** $(W, Ca, I) \equiv (0, 1, 2)$，在 `src/losses.py:48` 与 `src/metrics.py:45` 各声明一份（已知 SSoT 重复，待 §B1 重构）。
+1. **Channel order：** $(W, Ca, I) \equiv (0, 1, 2)$ ，在 `src/losses.py:48` 与 `src/metrics.py:45` 各声明一份（已知 SSoT 重复，待 §B1 重构）。
 2. **Voxel pitch：** $(p_z, p_y, p_x) = (0.2, 0.625, 0.625)$ mm 在所有 config / 评估代码中假定一致。
 3. **No y-flip：** GT 生成时**禁止** y-flip（GE_liver.jl 自带 2 次 y-flip 互相抵消），否则与 CT 输入失配（见 `material_decomp_gt.py:245-248`）。
 4. **Patch 训练 / 全 volume 评估：** 训练只见 11×128×128 patch，评估用 sliding-window inference 还原 $800 \times 512 \times 512$ 全体。
-5. **Softplus 输出非负：** 物理上 $\rho \geq 0$；Softplus 比 ReLU 多保留小负 $z$ 的 gradient，对 iodine 弱信号 channel 关键。
+5. **Softplus 输出非负：** 物理上 $\rho \geq 0$ ；Softplus 比 ReLU 多保留小负 $z$ 的 gradient，对 iodine 弱信号 channel 关键。
 6. **AMP：** RTX 4090 默认 bf16（fp32 dynamic range + 同 Tensor Core 吞吐），无需 GradScaler。
 7. **No DDP for single-round eval：** evaluate.py 单卡跑 sliding window；MCCV 并行靠 `run_mccv.py` 在多卡间分配 round。
 

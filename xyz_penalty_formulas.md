@@ -8,7 +8,6 @@ tags:
 date_created: 2026-05-11
 date_updated: 2026-05-13
 ---
-c x d fcxdf
 # 3D-GECCU-Net 中 adaptive per-voxel attention 的全部公式（含单位）
 
 *来源：`src/models.py` · Config：`configs/5.3_sweep02_t2t3.yaml`（`model.adaptive_attention: true`）*
@@ -17,7 +16,7 @@ c x d fcxdf
 
 ## 1. 物理 motivation
 
-Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,  0.625,  0.625)\ \text{mm}$：z 方向 slice 间距比 in-plane 像素细约 $3\times$。在 3D non-local 聚合中，邻居 weight 的合理分配应取决于**局部解剖**：
+Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,  0.625,  0.625)\ \text{mm}$ ：z 方向 slice 间距比 in-plane 像素细约 $3\times$ 。在 3D non-local 聚合中，邻居 weight 的合理分配应取决于**局部解剖**：
 
 - **血管**：z 方向细长结构（aorta 直径 ≈ 25 mm，沿 z 长度 ≈ 300 mm，长径比 ≈ 12 : 1）。物理上同 voxel 的相邻 z slice 几乎在同一血管腔内 → 应该多看 z 邻居。
 - **肝脏 parenchyma**：各向同性纹理 → in-plane 与 cross-slice 邻居等价 → weight 应均匀。
@@ -28,7 +27,7 @@ Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,  0.625,  0.625)\ \text{mm}$：
 **Design choice.** 候选池保持固定（用 isotropic raw distance 选 top-$N_{\text{total}}$ = 30，覆盖 z 与 xy 各方向冗余），但 ECC 聚合从均匀 mean 改成 **per-voxel softmax 加权 sum**。该 attention 由一个 spatial-local（1×1×1 conv）predictor 端到端学得。
 
 **Assumption 1.** Voxel pitch 在整张体内均匀，无 gantry tilt、无 reformat。
-**Assumption 2.** 候选池的 hard top-N 选择不可微 — 但 selection criterion（$d_{\text{raw}}$）不依赖任何可学习参数，故无梯度需求。
+**Assumption 2.** 候选池的 hard top-N 选择不可微 — 但 selection criterion（ $d_{\text{raw}}$ ）不依赖任何可学习参数，故无梯度需求。
 **Assumption 3.** Attention head 的 receptive field 是 1 voxel（1×1×1 conv），完全 local prediction，不增加额外感受野。
 **Assumption 4.** 多个 LNFA stage 各自独立学一个 attention head（feature scale 不同，weight 不共享）。
 
@@ -38,10 +37,10 @@ Voxel pitch 各向异性 $(p_z, p_y, p_x) = (0.2,  0.625,  0.625)\ \text{mm}$：
 
 - Voxel index 偏移 $(dz, dy, dx)$ — 单位：**voxel**（无量纲整数）
 - Voxel pitch $(p_z, p_y, p_x)$ — 单位：**mm / voxel**；config 值 $(0.2,  0.625,  0.625)$
-- 搜索窗 $K_{xy} = 9$，$K_z = 11$（单位：voxel）
+- 搜索窗 $K_{xy} = 9$ ， $K_z = 11$ （单位：voxel）
 - 候选池大小 $N_{\text{total}} = 30$
 - Attention head 隐层维度 $h = 32$
-- 中心 voxel $c = (z_c, y_c, x_c)$；近邻 $q_i = c + (dz_i, dy_i, dx_i)$
+- 中心 voxel $c = (z_c, y_c, x_c)$ ；近邻 $q_i = c + (dz_i, dy_i, dx_i)$
 - 当前 stage 输入特征 $X \in \mathbb{R}^{B \times C_{\text{in}} \times D \times H \times W}$
 - Per-voxel attention 输出 $A \in \mathbb{R}^{B \times N_{\text{total}} \times D \times H \times W}$
 
@@ -60,16 +59,16 @@ $$
 
 ------------------------------------------------------------------------
 
-## 4. 候选池构造（top-$N_{\text{total}}$ isotropic）
+## 4. 候选池构造（top-N<sub>total</sub> isotropic）
 
-候选集 $\Omega$（剔除同 slice 的 in-plane $3\times 3$）：
+候选集 $\Omega$ （剔除同 slice 的 in-plane $3\times 3$ ）：
 
 $$
 \Omega  =  \bigl\lbrace(dz, dy, dx) \in [-K_z/2,  K_z/2] \times [-K_{xy}/2,  K_{xy}/2]^{2}
  :  \neg (dz = 0 \wedge |dy| \leq 1 \wedge |dx| \leq 1)\bigr\rbrace
 $$
 
-候选邻居选择 — 按 **isotropic raw 距离** 排序取 top-$N_{\text{total}}$：
+候选邻居选择 — 按 **isotropic raw 距离** 排序取 top-$N_{\text{total}}$ ：
 
 $$
 d_{\text{raw}}(dz, dy, dx)  =  \sqrt{ dz_p^{ 2} + dy_p^{ 2} + dx_p^{ 2} }
@@ -86,7 +85,7 @@ $$
 
 **为何强制 isotropic 选 candidates**：若用任何各向异性偏好（例如偏好 z 或偏好 xy）选 candidates，候选池就已经被某一方向饱和；attention head 在血管处即使想看 z 邻居也无候选可选。Isotropic candidates 让 z / xy 各方向都进入池子，attention 才有自由度。
 
-**N_total 大小选择**：$N_{\text{total}} = 30$，比传统 hard top-20 多 10 个 candidates 作 redundancy。中间张量 $(B, D \cdot H \cdot W, N_{\text{total}}, C)$ 显存涨 $30 / 20 = 1.5\times$。
+**N_total 大小选择**： $N_{\text{total}} = 30$ ，比传统 hard top-20 多 10 个 candidates 作 redundancy。中间张量 $(B, D \cdot H \cdot W, N_{\text{total}}, C)$ 显存涨 $30 / 20 = 1.5\times$ 。
 
 ------------------------------------------------------------------------
 
@@ -94,7 +93,7 @@ $$
 
 #### 公式
 
-记 $W^{(1)} \in \mathbb{R}^{h \times C_{\text{in}}}$、$W^{(2)} \in \mathbb{R}^{N_{\text{total}} \times h}$ 为两层 1×1×1 Conv3d 权重（含 bias 略），$\sigma_{0.1}(\cdot) = \mathrm{LeakyReLU}_{0.1}(\cdot)$，$*$ 为 1×1×1 spatial convolution（对每个 voxel 独立等价于全连接）：
+记 $W^{(1)} \in \mathbb{R}^{h \times C_{\text{in}}}$ 、 $W^{(2)} \in \mathbb{R}^{N_{\text{total}} \times h}$ 为两层 1×1×1 Conv3d 权重（含 bias 略）， $\sigma_{0.1}(\cdot) = \mathrm{LeakyReLU}_{0.1}(\cdot)$ ， $*$ 为 1×1×1 spatial convolution（对每个 voxel 独立等价于全连接）：
 
 $$
 \boxed{ 
@@ -231,7 +230,7 @@ $$
 
 #### Numerical bounds
 
-候选池中 $|dz_{p, i}|$ 范围：$\lbrace0.2, 0.4, \ldots, 1.0\rbrace$ mm（由 $K_z = 11,\ p_z = 0.2$）；$|dxy_{p, i}|$ 范围：$\lbrace0.625,\ 0.625\sqrt{2},\ldots\rbrace$ mm。极端情形下 $\rho_{\text{z-bias}} \in [0.32,\ 1.6]$（若 attention 全集中在最远 z offset 或 in-plane offset）。
+候选池中 $|dz_{p, i}|$ 范围： $\lbrace0.2, 0.4, \ldots, 1.0\rbrace$ mm（由 $K_z = 11,\ p_z = 0.2$ ）； $|dxy_{p, i}|$ 范围： $\lbrace0.625,\ 0.625\sqrt{2},\ldots\rbrace$ mm。极端情形下 $\rho_{\text{z-bias}} \in [0.32,\ 1.6]$ （若 attention 全集中在最远 z offset 或 in-plane offset）。
 
 > 来源：scripts/export_attention.py — `compute_zbias_score()`
 
@@ -312,5 +311,5 @@ PyTorch 默认 `nn.Conv3d` 初始化（Kaiming uniform on weight, zero on bias�
 
 #### Failure mode 监控
 
-- **Mode collapse**：若 $A_{c, i} \to \delta_{i, i^*}$（softmax 退化成 one-hot）→ 单邻居输出，等效 nearest-neighbor copy。监控 attention entropy $H_c = -\sum_i A_{c, i} \log A_{c, i}$，应保持 $> 0.5 \cdot \log N_{\text{total}}$。
-- **Mode dispersion**：若 attention 始终均匀（$H_c \approx \log N_{\text{total}}$）→ predictor 没学到 anatomy 信号。Monitor `predictor` 权重的 L2 norm 是否随 epoch 增长。
+- **Mode collapse**：若 $A_{c, i} \to \delta_{i, i^*}$ （softmax 退化成 one-hot）→ 单邻居输出，等效 nearest-neighbor copy。监控 attention entropy $H_c = -\sum_i A_{c, i} \log A_{c, i}$ ，应保持 $> 0.5 \cdot \log N_{\text{total}}$ 。
+- **Mode dispersion**：若 attention 始终均匀（ $H_c \approx \log N_{\text{total}}$ ）→ predictor 没学到 anatomy 信号。Monitor `predictor` 权重的 L2 norm 是否随 epoch 增长。
