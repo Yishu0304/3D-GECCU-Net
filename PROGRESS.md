@@ -128,6 +128,8 @@ Injects a physical prior into the adaptive attention: high-HU voxels (bone / con
 - [ ] 11-round MCCV with adaptive attention + HU-gated z-bias prior (`hu_zbias_prior: true`) — ablation arm
 - [ ] Paper Figure F: per-stage z-bias score maps over vessel / liver / bone ROIs (uses `scripts/export_attention.py`)
 
+更前瞻的 journal-arm roadmap (denoising / vol fraction / HU RMSE / multi-baseline 复现 / clinical / kev input / PCCT / 6-material decomposition) → [NEXT_STEPS.md](NEXT_STEPS.md)
+
 ---
 
 ## Key engineering notes
