@@ -391,6 +391,189 @@ Source: `src/models.py:300-348`（forward 链路）
 
 ------------------------------------------------------------------------
 
+### 5.7 HU-gated z-bias prior（opt-in extension）
+
+§5.0-5.6 中 attention 完全从 voxel feature 学，没有任何物理先验。本节定义一个**可选叠加项** — 用输入 HU 值门控的物理 prior 直接注入 softmax logits，把"高 HU 解剖结构在 z 方向连续"这条物理规律显式给模型。
+
+**开关**：`model.hu_zbias_prior` ；`false` 时全部 collapse 回 §5.2 数学（bit-exact）。
+
+#### 5.7.1 物理 motivation
+
+DECT 输入 80 kVp / 140 kVp 通道近似为 HU 值。HU 与 anatomy 类的对应：
+
+| Anatomy | HU 范围（80 kVp 近似）| z 方向延展性 | Prior 期望方向 |
+|---|---|---|---|
+| 空气、肺 | $\lesssim -500$ | 不适用 | n/a |
+| 软组织（肝/肌肉）| $\approx 30 \sim 80$ | 各向同性 | 不偏（让 predictor 自学）|
+| 造影血管（aorta、IVC）| $\approx 200 \sim 600$ | 强 z 延展 | 偏 z |
+| 骨皮质 | $\approx 800 \sim 2000$ | 强 z 延展 | 偏 z |
+
+→ "HU 高 ⇒ z 方向连续" 是 phantom anatomy 层面**可观察**的物理事实，与具体 patch 无关。把它显式注入模型，避免 predictor 在小数据量下必须从零学这条规律。
+
+**Assumption A** （HU 来源）：输入 80 kVp 通道未做归一化（datasets.py 直送原始 HU）。若上游归一化，需在 prior 前 de-normalize。
+**Assumption B** （仅 phantom 域）：HU 与 anatomy 的对应在 XCAT material 表内固定；临床应用需重新校 $h_0$ / $\tau$。
+**Assumption C** （per-stage λ）：不同 LNFA stage 有不同 receptive field，对应不同物理尺度 → λ 不跨 stage 共享。
+
+#### 5.7.2 标准化 prior 权重 w<sub>c</sub>（固定，无梯度）
+
+对**已选定的 $N_{\text{total}}$ 个 candidate offsets**（§5.1 的 isotropic 选出的那 30 个）算一个 anisotropic 加权距离：
+
+$$
+d_w^{(i)} \;=\; \sqrt{\,\alpha_z^{(\text{p})} \cdot dz_{p,i}^{\,2} \;+\; \beta_{xy}^{(\text{p})} \cdot \bigl(dy_{p,i}^{\,2} + dx_{p,i}^{\,2}\bigr)\,}
+\quad [\text{mm}]
+$$
+
+默认 $\alpha_z^{(\text{p})} = 1.0,\; \beta_{xy}^{(\text{p})} = 1.5$ → xy 加权重 → z 邻居 $d_w$ 更小。
+
+定义"距离越近偏好越高"：
+
+$$
+w_i = -d_w^{(i)}
+$$
+
+跨 $N_{\text{total}}$ 标准化为零均值单位方差：
+
+$$
+\boxed{\;
+w_c^{(i)} \;=\; \frac{w_i - \bar w}{\sigma_w + \varepsilon}
+\;}
+\qquad \bar w = \frac{1}{N_{\text{total}}} \sum_i w_i,\quad \sigma_w = \mathrm{std}(w_i),\quad \varepsilon = 10^{-6}
+$$
+
+**性质**：
+
+| 方向 | $w_c$ 符号 | 对 logits 的作用 |
+|---|---|---|
+| z 方向 offset（dz ≠ 0, dxy 小）| $w_c > 0$ | 推升 logit → softmax 后权重提高 |
+| xy 方向 offset（dz = 0, dxy 大）| $w_c < 0$ | 压低 logit → 权重降低 |
+| 跨 N 总和 | $\sum_i w_c^{(i)} \approx 0$ | 与 softmax 平移不变性一致，不引入整体偏移 |
+
+$w_c$ 在 `_precompute_offsets()` 末尾算出，注册为 buffer（无梯度），跟 `.to(device)` / state_dict 走。
+
+#### 5.7.3 HU sigmoid 门控 g(HU)
+
+$$
+\boxed{\;
+g(\mathrm{HU}_c) \;=\; \sigma\!\left(\frac{\mathrm{HU}_c - h_0}{\tau}\right)
+\;=\; \frac{1}{1 + \exp\!\bigl(-(\mathrm{HU}_c - h_0) / \tau\bigr)}
+\;\in\; [0, 1]
+\;}
+$$
+
+默认 $h_0 = 100$ HU，$\tau = 50$ HU。
+
+**典型 g 值**：
+
+| Anatomy | HU | $g$ |
+|---|---|---|
+| 空气 | $-1000$ | $\approx 10^{-10}$ |
+| 肝脏 | $50$ | $\approx 0.27$ |
+| 造影血管 | $400$ | $\approx 1.00$ |
+| 骨皮质 | $1500$ | $\approx 1.00$ |
+
+→ 软组织 / 空气区 prior 被 gate 软关闭；高 HU 区 prior 全开。
+
+**HU 取源**：输入第 `hu_zbias_energy_channel` 通道（默认 0 = 80 kVp）。深层 stage 时 HU 还在 input resolution，先 `F.adaptive_avg_pool3d` 下采样到 stage 当前 spatial size。
+
+#### 5.7.4 可学习强度 λ<sup>(ℓ)</sup>
+
+每个 LNFA stage $\ell$ 注册一个 `nn.Parameter`：
+
+$$
+\lambda^{(\ell)} \in \mathbb{R}, \qquad \lambda^{(\ell)}_{\text{init}} = 1.0
+$$
+
+控制该 stage 的 prior 强度。端到端学：
+
+- 数据支持 prior → $\lambda^{(\ell)} > 0$ 且增长
+- 数据不支持 prior → $\lambda^{(\ell)} \to 0$（prior 自动失活）
+- $\lambda^{(\ell)} < 0$ 理论可能（prior 方向取反）→ 提示数据与 prior 假设不符
+
+#### 5.7.5 Bias 注入到 logits
+
+把 prior 加到 §5.2 predictor 的 logits 上，再做 softmax：
+
+$$
+\boxed{\;
+A_{c, i} \;=\; \mathrm{softmax}_{N_{\text{total}}}\!\Bigl(\,\underbrace{\mathrm{Predictor}(X_c)_i}_{\text{adaptive, §5.2}} \;+\; \underbrace{\lambda^{(\ell)} \cdot g(\mathrm{HU}_c) \cdot w_c^{(i)}}_{\text{HU-gated prior bias}}\,\Bigr)
+\;}
+$$
+
+**当 prior 关闭** (`hu_zbias_prior: false`)：bias 项整体为 0 → 公式 collapse 回 §5.2，数值 bit-exact。
+
+**Broadcast**：
+
+| 张量 | shape |
+|---|---|
+| Predictor logits | $(B, N_{\text{total}}, D, H, W)$ |
+| $\lambda^{(\ell)}$ | $()$ → 广播全维 |
+| $g(\mathrm{HU})$ | $(B, 1, D, H, W)$ → 广播 N 维 |
+| $w_c$ | $(N_{\text{total}})$ → reshape $(1, N_{\text{total}}, 1, 1, 1)$ |
+| Bias | $(B, N_{\text{total}}, D, H, W)$ ✓ |
+
+#### 5.7.6 L2 正则化 R(λ)
+
+防 $\lambda^{(\ell)}$ 单方向无界漂移，加 L2 软约束：
+
+$$
+\mathcal{R}_{\lambda} \;=\; \mu \cdot \sum_{\ell \in \text{LNFA stages}} \bigl(\lambda^{(\ell)}\bigr)^{2}
+\qquad \mu = 10^{-3}
+$$
+
+加到总训练 loss：
+
+$$
+\mathcal{L}_{\text{train}} \;=\; \underbrace{\mathcal{L}_{\text{HybridLoss3D}}}_{\text{§9}} \;+\; \mathcal{R}_{\lambda}
+$$
+
+**为何用 L2 而非硬 clip**：硬 clip 在边界不可导；L2 软约束让 $\lambda$ 自由学但抑制爆炸值。
+
+**Numerical**：$\mathcal{R}_{\lambda}$ 加在 autocast 之外（DDP-safe），训练 log 记为 `zbias_reg`。
+
+#### 5.7.7 Disabled 状态 bit-exact 保证
+
+`hu_zbias_prior: false` 时：
+
+1. 不创建 $\lambda^{(\ell)}$ `nn.Parameter` → state_dict 无新 key
+2. 不注册 `zbias_wc` buffer → state_dict 无新 buffer
+3. `AdaptiveAttentionHead.forward` 跳过 bias 分支 → 数值 bit-exact
+4. `zbias_reg_loss()` 返回 0 标量 → 训练 loss 数学不变
+
+→ CP1-CP7 旧 checkpoint 在 `hu_zbias_prior: false` 下加载完全兼容。
+
+#### 5.7.8 完整链路与不变量（含 prior）
+
+```
+voxel feature X (B, C, D, H, W)              raw HU input (B, 1, D0, H0, W0)
+        |                                                  |
+        v                                                  v
+   Predictor (W1, W2)               g = sigmoid((HU - h0) / tau)
+        |                                                  |
+        |                                  adaptive_avg_pool3d → (B, 1, D, H, W)
+        v                                                  v
+   logits (B, N_total, D, H, W)              gate g (B, 1, D, H, W)
+        |                                                  |
+        |              bias = λ^(ℓ) · g · w_c       <-- §5.7.5
+        |              (broadcast 5D)
+        v                                                  v
+   logits + bias                                    [prior off → bias = 0]
+        |
+        v
+   softmax over N_total → A (B, N_total, D, H, W)   <-- §5.2 终点
+        |
+        v (送进 ECC §5.3 加权聚合)
+```
+
+**新增不变量**（在 §5.6 4 条基础上）：
+
+5. $g(\mathrm{HU}) \in [0, 1]$ ；prior 至多让 logit 偏移 $|\lambda^{(\ell)} \cdot w_c^{(i)}|$
+6. $w_c$ 固定不学，$\lambda^{(\ell)}$ 学；prior 在 disabled 时数值 bit-exact 等价于 §5.2
+7. `zbias_reg` 仅约束 $\lambda$ 大小，不约束 predictor 权重
+
+Source: `src/models.py:43-126`（ZBiasConfig dataclass + 验证）、`src/models.py:244-270`（forward bias 注入）、`src/models.py:413-433`（_precompute_offsets 末尾算 $w_c$）。
+
+------------------------------------------------------------------------
+
 ## 6. LNFA Block：local + non-local fusion
 
 每个 multi-scale path 用同一个 LNFA block 把局部 2D 卷积与 3D non-local 融合。

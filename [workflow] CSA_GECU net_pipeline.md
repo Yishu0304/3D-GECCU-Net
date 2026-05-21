@@ -19,30 +19,46 @@ date_created: 2026-05-12
 ```
 Cross-Slice-Aware Graph Edge-Conditioned U-Net/
 ├── configs/
-│   ├── 5.3_sweep02.yaml             # FINAL paper config
-│   ├── 5.3_sweep02_t2t3.yaml        # Tier-2/3 ablation
+│   ├── 5.3_sweep02.yaml             # CHAMPION paper config (CP1-CP6)
+│   ├── 5.3_sweep02_t2t3.yaml        # Adaptive-attention variant (CP7) + HU prior knobs (CP9)
+│   ├── smoke_zbias.yaml             # HU-prior smoke test (CP9)
 │   ├── lineprofiles.yaml            # 4 line-profile 采样位置
 │   ├── smoke.yaml                   # 快速 smoke 测试
-│   └── old/                         # 18 个历史 sweep（archived）
+│   └── old/                         # 18 个历史 sweep (archived)
 │
 ├── src/
-│   ├── models.py                    # 网络架构（§5）
-│   ├── losses.py                    # Hybrid loss（§6）
-│   ├── datasets.py                  # 数据加载 + sliding window inference（§3, §8）
-│   ├── metrics.py                   # 评估指标（§9）
-│   └── utils.py                     # config / checkpoint / seed helpers
+│   ├── models.py                    # GECCUNet2D + adaptive attn + HU prior (§5)
+│   ├── losses.py                    # HybridLoss3D (§6)
+│   ├── datasets.py                  # 数据加载 + sliding window inference (§3, §8)
+│   ├── metrics.py                   # 评估指标 (§9)
+│   ├── constants.py                 # SSoT (材料 / 能量 / pitch 常量)
+│   ├── physics_utils.py             # mass-attenuation 矩阵
+│   ├── material_decomp_common.py    # GT 生成共享 helpers
+│   ├── viz.py                       # plot helpers
+│   ├── utils.py                     # config / checkpoint / seed / device
+│   └── old/                         # archived 前代实现
 │
 ├── scripts/
-│   ├── train.py                     # 单 round 训练入口（§5）
-│   ├── evaluate.py                  # 单 round 评估入口（§7）
-│   ├── run_mccv.py                  # MCCV orchestrator，多 round 并行（§6）
-│   ├── baseline_lsq.py              # LSQ-volconv direct-inversion baseline（§10.1）
-│   ├── baseline_xue2017.py          # Xue 2017 PWSQS statistical baseline（§10.2）
-│   ├── material_decomp_gt.py        # XCAT phantom → GT material map（§1）
+│   ├── train.py                     # 单 round 训练入口 (§5)
+│   ├── evaluate.py                  # 单 round 评估入口 (§7)
+│   ├── run_mccv.py                  # MCCV orchestrator, 多 round 并行 (§6)
+│   ├── baseline_lsq.py              # LSQ-volconv direct-inversion baseline (§10.1)
+│   ├── baseline_xue2017.py          # Xue 2017 PWSQS statistical baseline (§10.2)
+│   ├── material_decomp_gt.py        # XCAT phantom → GT material map (§1)
+│   ├── material_decomp_gt_v2.py     # GT generator v2 (revised LUT)
+│   ├── export_attention.py          # 导出 attention map + z-bias score PNG (CP7, §11)
+│   ├── verify_hu_zbias.py           # HU prior 验证 harness (CP9, §11.5)
+│   ├── _capture_ref.py              # verify_hu_zbias 辅助 (snapshot reference state)
 │   ├── viz_lineprofile_locations.py # GT slice overlay with line positions
-│   ├── viz_lineprofile_recolor.py   # 重绘 line profile（统一配色）
+│   ├── viz_lineprofile_recolor.py   # 重绘 line profile (统一配色)
+│   ├── warm_cache.py                # page-cache 预热 (SMB)
 │   ├── quick_preview.py             # 单 phantom inference 预览
-│   └── smoke_test.py                # CPU 快速 sanity check
+│   ├── smoke_test.py                # CPU/CUDA 快速 sanity check
+│   └── old/                         # archived 前代 scripts
+│
+├── notebooks/
+│   ├── 01_compare_results.ipynb     # 跨 exp 表 + bar chart
+│   └── 02_visualize_outputs.ipynb   # per-phantom output viewer
 │
 ├── results/<exp_name>/round<N>/     # 单 round 输出
 │   ├── config_used.yaml
@@ -50,7 +66,13 @@ Cross-Slice-Aware Graph Edge-Conditioned U-Net/
 │   ├── logs/train_log.jsonl
 │   └── summary.json
 │
-└── [physics] geccunet_method.md, [workflow] geccunet_pipeline.md, xyz_penalty_formulas.md
+├── CLAUDE.md                        # 项目说明文档 (给 Claude Code agent)
+├── PROGRESS.md                      # CP1-CP9 历史 + 当前 outstanding
+├── README.md                        # 顶层入口 + quick start
+├── [physics] CSA_GECU net_method.md # 完整数学方法 (§5.7 含 HU prior)
+├── [workflow] CSA_GECU net_pipeline.md  # 本档
+├── xyz_penalty_formulas.md          # adaptive attn + HU prior 公式 (§12)
+└── [meta] Obsidian_writing_rules.md # markdown 写作规则
 ```
 
 ------------------------------------------------------------------------
@@ -267,26 +289,49 @@ EncoderBlock2D.forward(x)    src/models.py:418-431
 #### LNFA 内部
 
 ```
-LNFABlock2D.forward(x)       src/models.py:298-318
+LNFABlock2D.forward(x)                          src/models.py:495-545
     │
-    ├─ Local:    Conv2d_k3(fold(x)) → BN → LeakyReLU → unfold       L:300-302
-    ├─ Non-local: NonLocalFeatureExtractor(x)                       L:305
+    ├─ Local:    Conv2d_k3(fold(x)) → BN → LeakyReLU → unfold     L:530-532
+    │
+    ├─ Non-local: NonLocalFeatureExtractor(x, hu=hu, lam=lam_l)   L:535
     │       │
-    │       ├─ Precomputed offsets (top-N by d_weighted, §5 of physics)
-    │       ├─ Replicate-pad input                                   L:228-229
-    │       ├─ For i in 0..N-1: collect shifted views                L:231-241
-    │       ├─ Stack → ECC + BN + LeakyReLU                          L:242-252
-    │       └─ Return (B, C_out, D, H, W)
+    │       ├─ Replicate-pad input on z + xy                       L:380-383
+    │       ├─ Gather N_total shifted views over offsets_tensor    L:385-396
+    │       │       (offsets pre-selected by isotropic top-N, fixed)
+    │       │
+    │       ├─ AdaptiveAttentionHead(x, hu, lam, w_c) → A          L:244-270
+    │       │       │
+    │       │       ├─ predictor(x) = W2 * LeakyReLU(W1 * x)       L:258
+    │       │       │
+    │       │       ├─ [if HU prior enabled]                       L:259-269
+    │       │       │     g  = sigmoid((HU - h0) / tau)
+    │       │       │     bias = lam * g * w_c.view(1,-1,1,1,1)
+    │       │       │     logits += bias
+    │       │       │
+    │       │       └─ A = softmax(logits, dim=N_total)
+    │       │
+    │       ├─ ECC(neighbors, distances, attention=A)              L:177-202
+    │       │     ├─ g_i = MLP_edge(d_i)        (per-edge gate)
+    │       │     ├─ gated = g_i ⊙ neighbor_features
+    │       │     └─ aggregated = (gated * A).sum(dim=N)           L:200
+    │       │
+    │       └─ Conv1x1 → BN3d → LeakyReLU → return (B, C_out, D, H, W)
     │
     ├─ Fuse: Conv1x1([Local; NonLocal]) → BN → LeakyReLU
     └─ + residual (or shortcut Conv1x1 if C_in ≠ C_out)
 ```
 
+**HU prior 数据流**：
+- 输入 80 kVp HU 通道由 `GECCUNet2D.forward` 透传给每个 LNFA stage（`hu_zbias_energy_channel: 0`，默认 0 通道）。
+- 每 stage 的 `lam = lam_l` 是该 stage 独立的 `nn.Parameter`（注册时机：仅当 `hu_zbias_prior: true`）。
+- `w_c` 是 stage 内固定 buffer，无梯度。
+- **Disabled 时**：HU prior 分支整体被 `if (self.zbias_enabled and hu is not None ...)` short-circuit 跳过 → 数值 bit-exact 等价 §5.2 纯 adaptive。
+
 ### 5.4 训练 loop（`scripts/train.py:run_epoch`）
 
 ```
 run_epoch(model, loader, loss_fn, optim, scaler, device, train, use_amp, amp_dtype):
-                                                          src/scripts/train.py:192-254
+                                                          scripts/train.py:170-270
     │
     ├─ model.train() or model.eval()
     ├─ ctx = enable_grad() if train else no_grad()
@@ -296,18 +341,30 @@ run_epoch(model, loader, loss_fn, optim, scaler, device, train, use_amp, amp_dty
     │     optimizer.zero_grad(set_to_none=True)        # if train
     │
     │     with autocast(cuda, bf16 if amp):
-    │         outputs = model(inputs)
+    │         outputs = model(inputs)                  # HU prior 在此层透传
     │         loss, metrics = loss_fn(outputs, targets)
     │
-    │     if train:
-    │         if scaler: scaler.scale(loss).backward(); scaler.step; scaler.update
-    │         else:      loss.backward(); optimizer.step()
+    │     [if HU prior enabled, AMP-外 + DDP-safe]    L:233-238
+    │         core = model.module if DDP else model
+    │         reg = core.zbias_reg_loss()              # mu * sum lambda^2
+    │         optimized = loss + reg
+    │         metrics["zbias_reg"] = float(reg.detach())
+    │     else:
+    │         optimized = loss
     │
-    │     accumulate totals (per-material breakdown)
+    │     if train:
+    │         if scaler: scaler.scale(optimized).backward(); scaler.step; scaler.update
+    │         else:      optimized.backward(); optimizer.step()
+    │
+    │     accumulate totals (per-material breakdown + zbias_reg)
     │     mid-epoch progress every N batch
     │
     └─ return _reduce_metrics(totals, n)               # DDP all-reduce
 ```
+
+**关键点**：
+- `zbias_reg` 永远是 metric 之一（disabled 时为 0），便于训练 log JSONL 字段稳定。
+- L2 reg **不进 autocast**：避免 bf16 下 lambda 平方溢出，且 DDP 各 rank 算出来一致（每 rank 都有完整 lambda 张量副本）。
 
 ### 5.5 一个 epoch 的代价
 
@@ -518,6 +575,73 @@ xue_decompose(mu_low, mu_high, ...)    scripts/baseline_xue2017.py:637-731
 
 ------------------------------------------------------------------------
 
+## 8.5 Stage 11.5：Adaptive attention 导出 + HU prior 验证
+
+新增工具，配合 CP7 (adaptive attention) 与 CP9 (HU prior)：
+
+### 8.5.1 `scripts/export_attention.py` — Attention map + z-bias score 导出
+
+```
+export_attention.py --exp-dir results/<exp>/round<N> --phantom <id> [--center-z 400]
+    │
+    ├─ load config_used.yaml + best_model.pth
+    ├─ build_model_from_config(cfg) on get_device()
+    ├─ load 1 phantom (load_real_volume) → (M, D, H, W) numpy
+    ├─ 取一个 patch 中心 (center-z/y/x 或 phantom 中心) → (1, M, pd, ph, pw)
+    │
+    ├─ model.eval() → forward() with no_grad
+    │     each NonLocalFeatureExtractor caches `last_attention` in eval mode
+    │
+    ├─ find_adaptive_lnfa(model) → list[(name, module)] (筛选 attention_head 非 None)
+    │
+    └─ for each adaptive LNFA stage:
+          ├─ attn = mod.last_attention.squeeze(0).cpu().numpy()         # (N, d, h, w)
+          ├─ z_bias = compute_zbias_score(attn, offsets, voxel_pitch)   # (d, h, w)
+          ├─ save .npy (z_bias volume, 可选 full attention)
+          ├─ upsample z_bias to patch resolution
+          ├─ render_zbias_overlay(anatomy_axial, z_bias[mid_z], PNG)
+          ├─ render_zbias_overlay(anatomy_coronal, z_bias[:, mid_y, :], PNG)
+          └─ collect for summary_panel
+```
+
+输出（`<exp_dir>/attention_export/<phantom>_*`）：
+
+- `zbias_<stage>.npy` — (D, H, W) z-bias score volume
+- `attn_<stage>.npy` — (N, D, H, W) 完整 attention（`--save-attention` 时）
+- `zbias_<stage>_axial.png`、`zbias_<stage>_coronal.png` — anatomy underlay + z-bias overlay
+- `summary.png` — 多 stage 拼图（paper Figure F 源）
+
+### 8.5.2 `scripts/verify_hu_zbias.py` — HU prior 验证 harness
+
+```
+verify_hu_zbias.py --base-config configs/5.3_sweep02_t2t3.yaml
+    │
+    ├─ Test 1: compile / import
+    │     - py_compile src/models.py + scripts/train.py
+    │     - import GECCUNet2D + AdaptiveAttentionHead + ZBiasConfig
+    │
+    ├─ Test 2: OFF-mode bit-exact parity
+    │     - build model with hu_zbias_prior=false
+    │     - state_dict key 集合 vs CP7 reference 完全一致 (无新增 / 缺失)
+    │     - 同输入 forward 后输出 tensor 数值 bit-exact 一致
+    │
+    ├─ Test 3: ON-mode gradient flow
+    │     - build model with hu_zbias_prior=true
+    │     - forward + backward 一次
+    │     - 每 stage 的 lambda^(l) 都有 finite + 非零梯度
+    │     - 与 torch.utils.checkpoint 边界兼容（lambda 不跨 checkpoint）
+    │
+    └─ Test 4: invalid config fail-fast
+          - 故意写错（如 hu_zbias_tau=-1）→ ZBiasConfig.validate() 立刻抛错
+          - 故意 hu_zbias_prior=true + adaptive_attention=false → 立刻抛错
+```
+
+辅助：`scripts/_capture_ref.py` — snapshot 一份 reference state_dict / 输出 tensor 供 Test 2 对比。
+
+`configs/smoke_zbias.yaml` — 3-epoch ON-mode smoke train，验证：loss 单调下降、无 NaN、`zbias_reg` 字段正常 log。
+
+------------------------------------------------------------------------
+
 ## 9. 工具脚本
 
 | Script | 作用 | 主要 file:line |
@@ -525,9 +649,12 @@ xue_decompose(mu_low, mu_high, ...)    scripts/baseline_xue2017.py:637-731
 | `scripts/quick_preview.py` | 单 phantom + 单 z slice 渲染，验证 sliding-window patching | `:34-119` |
 | `scripts/viz_lineprofile_locations.py` | GT slice 上画 line profile 位置 overlay | `:71-159` |
 | `scripts/viz_lineprofile_recolor.py` | 重绘 line profile PNG（统一配色 / line width）| `:64-99` |
-| `scripts/smoke_test.py` | CPU 上跑 1 forward + 1 backward，验证模型 + loss 不爆 | `:` |
+| `scripts/smoke_test.py` | CPU/CUDA 上跑 1 forward + 1 backward，验证模型 + loss 不爆 | `:1-330` |
 | `scripts/warm_cache.py` | 预热 SMB volume mount（first-touch 慢，warm 后稳定）| `:66-158` |
 | `scripts/material_decomp_gt_v2.py` | v2 GT 生成（6-basis 扩展，更细组织 decomposition）| `:442-528` |
+| `scripts/export_attention.py` | Per-stage attention 导出 + z-bias score PNG (CP7, §8.5.1) | `:1-280` |
+| `scripts/verify_hu_zbias.py` | HU prior 验证 harness (CP9, §8.5.2) | `:1-200` |
+| `scripts/_capture_ref.py` | verify_hu_zbias 辅助 (reference snapshot) | `:1-73` |
 
 ------------------------------------------------------------------------
 

@@ -1,8 +1,16 @@
+---
+title: "Development Progress — CSA-GECU-Net"
+tags:
+  - progress
+  - cross-slice-aware
+  - gecc-unet
+date_created: 2026-04-27
+date_updated: 2026-05-21
+---
+
 # Development Progress
 
-**Status:** ✅ RSNA submission ready — 6-round MCCV complete, baseline comparison done, support document with quantitative table delivered.
-
-Last updated: 2026-05-05
+**Status:** ✅ RSNA submission shipped; journal-arm extension in pilot — adaptive per-voxel attention validated (4-epoch pilot val=0.391), HU-gated z-bias prior implemented as opt-in extension. 11-round MCCV pending.
 
 ---
 
@@ -44,7 +52,7 @@ Last updated: 2026-05-05
 ## Completed checkpoints
 
 ### ✅ CP1 — Core skeleton (Apr 27)
-- `src/models.py` — GECCUNet3D + NonLocalFeatureExtractor3D (z-weighted, configurable)
+- `src/models.py` — GECCUNet2D + NonLocalFeatureExtractor (z-weighted, configurable)
 - `src/losses.py` — TVLoss3D, PerceptualLoss3D, LPIPSLoss3D, HybridLoss3D
 - `src/utils.py`, `src/datasets.py`, `src/metrics.py`
 - `scripts/smoke_test.py` validation passing
@@ -80,6 +88,33 @@ Final config: [`configs/5.3_sweep02.yaml`](configs/5.3_sweep02.yaml)
 - `scripts/viz_lineprofile_recolor.py` — re-renders profiles with color-matched legend
 - Support document (`~/Desktop/support document.docx`) — quantitative table + figures with captions
 
+### ✅ CP7 — Adaptive per-voxel attention (May 12-13)
+Replaces the static (alpha_z, beta_xy) neighbor-selection scheme with a per-voxel learnable softmax over a 30-candidate pool:
+- `AdaptiveAttentionHead` (1×1×1 Conv3D MLP, ~96 K params total across 9 LNFA heads) added to `src/models.py`.
+- `EdgeConditionedConv` aggregation switches from uniform mean to attention-weighted sum when `adaptive_attention: true`.
+- Candidate pool forced to **isotropic** distance ordering (alpha=beta=1) so z and xy directions are both well-represented; attention learns the actual weighting at runtime.
+- `scripts/export_attention.py` — exports per-stage attention map + z-bias score volume + axial/coronal overlay PNGs for paper Figure F.
+- Synced across Linux/CUDA project and Mac/MPS port (`CSA-GECU-Net_mac/`); `src/models.py` diff = 0.
+- 4-epoch pilot on `5.3_sweep02_t2t3.yaml` (RTX 4090, bs=1, amp=bf16, 92.5 M params): train 0.582 → 0.268, val 6.502 → **0.391** (monotone), 1 h 57 m wall-clock. Epoch-1 val spike traced to `l2_water` warm-up; resolves by epoch 2.
+
+### ✅ CP8 — Refactor: GECCUNet3D → GECCUNet2D (May 18)
+- Renamed the model class to reflect the actual architecture (2D convolutional backbone wrapping a 3D non-local block).
+- Removed legacy backward-compat aliases (`GECCUNet3D`, `LNFABlock3D`, `ConvBlock3D`, `EncoderBlock3D`, `DecoderBlock3D`, `NonLocalFeatureExtractor3D`).
+- All call sites updated: `train.py`, `evaluate.py`, `smoke_test.py`, `notebooks/02_visualize_outputs.ipynb`.
+- Old checkpoints from CP1–CP7 require a state-dict-key compatibility check before reload (PyTorch generally serializes attribute names rather than class names; expect bit-exact compatibility but confirm before re-using).
+
+### ✅ CP9 — HU-gated z-bias attention prior (May 19, opt-in default-OFF)
+Injects a physical prior into the adaptive attention: high-HU voxels (bone / contrast-filled vessel — z-elongated structures) weight z-direction neighbours more.
+- `ZBiasConfig` dataclass + fail-fast validation in `src/models.py`.
+- Bias term `lambda * sigmoid((HU - hu0) / tau) * w_c` injected into `AdaptiveAttentionHead` softmax logits.
+- `w_c` = standardized z-favoured proximity weights over the selected candidate pool (fixed, no grad).
+- `lambda` = per-LNFA-stage learnable scalar (nn.Parameter); L2 penalty `lambda_l2` keeps it bounded.
+- `g(HU)` = sigmoid gate that activates the prior only on physically z-elongated voxels.
+- Bit-exact preserving when disabled (state_dict keys unchanged); RSNA champion results untouched.
+- `configs/5.3_sweep02_t2t3.yaml` — 8 `hu_zbias_*` knobs (default `hu_zbias_prior: false`).
+- `scripts/verify_hu_zbias.py` + `configs/smoke_zbias.yaml` + `scripts/_capture_ref.py` — self-test harness (compile + import + OFF-parity bit-exact + ON-mode gradient flow + invalid-config fail-fast).
+- `scripts/train.py` — `run_epoch` logs `zbias_reg` and adds the L2 term to the optimized loss (outside autocast, DDP-safe).
+
 ---
 
 ## Outstanding (deferred to journal)
@@ -88,6 +123,10 @@ Final config: [`configs/5.3_sweep02.yaml`](configs/5.3_sweep02.yaml)
 - [ ] Full Xue 2017 baseline across 30 test phantoms
 - [ ] Anatomical region-level (chest vs abdomen) per-material breakdown
 - [ ] Optional: 3D U-net baseline (GECCU minus LNFA + ECC modules)
+- [ ] Verify old CP1–CP7 checkpoints reload cleanly under the renamed `GECCUNet2D` class
+- [ ] 11-round MCCV with adaptive attention (`5.3_sweep02_t2t3.yaml`, `hu_zbias_prior: false`) — baseline arm
+- [ ] 11-round MCCV with adaptive attention + HU-gated z-bias prior (`hu_zbias_prior: true`) — ablation arm
+- [ ] Paper Figure F: per-stage z-bias score maps over vessel / liver / bone ROIs (uses `scripts/export_attention.py`)
 
 ---
 
